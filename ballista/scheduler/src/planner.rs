@@ -42,12 +42,13 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, Partitioning, ReplaceChildrenOptions,
-    replace_children_if_necessary,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    ReplaceChildrenOptions, replace_children_if_necessary,
 };
 use log::debug;
 
@@ -335,6 +336,14 @@ impl DefaultDistributedPlanner {
                     let input = children[0].clone();
                     let input =
                         self.optimizer_ensure_requirements.optimize(input, config)?;
+                    // An order-preserving repartition merges its inputs on the
+                    // sort key. A shuffle reads them back in arrival order, so
+                    // the ordering the parents were planned on is restored below
+                    // with a sort of each output partition.
+                    let lost_ordering = (repart.preserve_order()
+                        && input.output_partitioning().partition_count() > 1)
+                        .then(|| input.output_ordering().cloned())
+                        .flatten();
 
                     let shuffle_writer = create_shuffle_writer_with_config(
                         job_id,
@@ -343,10 +352,19 @@ impl DefaultDistributedPlanner {
                         Some(repart.partitioning().to_owned().try_into()?),
                         config,
                     )?;
-                    let unresolved_shuffle =
+                    let unresolved_shuffle: Arc<dyn ExecutionPlan> =
                         create_unresolved_shuffle(shuffle_writer.as_ref());
-
                     stages.push(shuffle_writer);
+
+                    if let Some(ordering) = lost_ordering {
+                        return Ok((
+                            Arc::new(
+                                SortExec::new(ordering, unresolved_shuffle)
+                                    .with_preserve_partitioning(true),
+                            ),
+                            stages,
+                        ));
+                    }
                     Ok((unresolved_shuffle, stages))
                 }
                 Partitioning::RoundRobinBatch(_)
@@ -1040,6 +1058,41 @@ mod test {
             plan,
             &datafusion::config::ConfigOptions::default(),
         )
+    }
+
+    /// An order-preserving hash repartition over several sorted partitions is
+    /// read back with a sort of each partition, since the shuffle reader does
+    /// not merge its inputs on the sort key.
+    #[test]
+    fn order_preserving_hash_repartition_is_sorted_after_the_shuffle()
+    -> Result<(), BallistaError> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let ordering =
+            LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::clone(&col))])
+                .unwrap();
+        let source = MemorySourceConfig::try_new(&[vec![], vec![]], schema, None)?
+            .try_with_sort_information(vec![ordering])?;
+        let sorted: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(source);
+        let repartition = Arc::new(
+            RepartitionExec::try_new(sorted, Partitioning::Hash(vec![col], 4))?
+                .with_preserve_order(),
+        );
+        let stages = stages_of(repartition)?;
+
+        assert_eq!(stages.len(), 2);
+        assert_plan!(stages[1].as_ref(), @"
+        ShuffleWriterExec: partitioning: Hash([a@0], 4)
+          SortExec: expr=[a@0 ASC], preserve_partitioning=[true]
+            UnresolvedShuffleExec: stage=1, partitioning: Hash([a@0], 4)
+        ");
+        Ok(())
     }
 
     /// A union branch over an unknown leaf of several partitions gets a stage
