@@ -196,13 +196,16 @@ impl BallistaAdapter {
                 )?)
             }
             (None, false) => {
-                // Ordered-writer path: when the child declared an output
+                // Ordered-writer path: when the exchange reports an output
                 // ordering, preserve it across the shuffle boundary with a
                 // k-way merge instead of the arrival-order concat that the
-                // regular reader does.
-                if exchange.partitioning().is_none()
-                    && let Some(ordering) = exchange.input().output_ordering()
-                {
+                // regular reader does. A hash exchange over several sorted
+                // partitions reports none, since rows of one output come from
+                // several of them. Over a single partition it keeps the
+                // ordering, and the parents rely on it, so the map outputs of
+                // that partition, which may come from several tasks, are
+                // merged here too.
+                if let Some(ordering) = exchange.properties().output_ordering() {
                     Arc::new(
                         RangeShuffleReaderExec::try_new(
                             stage_id,
