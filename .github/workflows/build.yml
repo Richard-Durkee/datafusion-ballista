@@ -59,6 +59,8 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -157,6 +159,7 @@ jobs:
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           # FIXME: temporary workaround, see: https://github.com/swatinem/rust-cache/issues/341
           cache-bin: ${{ matrix.os != 'macos-latest' }}
           workspaces: |
@@ -208,6 +211,8 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: rm LICENSE.txt
       - name: Download LICENSE.txt
@@ -253,6 +258,8 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: rm LICENSE.txt
       - name: Download LICENSE.txt
@@ -298,6 +305,8 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - run: rm LICENSE.txt
       - name: Download LICENSE.txt

@@ -37,6 +37,7 @@ runs:
       uses: ./.github/actions/setup-builder
     - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 #2.9.2
       with:
+        save-if: ${{ github.ref == 'refs/heads/main' }}
         shared-key: ${{ inputs.shared-key }}
     - name: Build Ballista binaries
       shell: bash

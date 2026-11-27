@@ -73,6 +73,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-macos-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo check
         run: |
           # Adding `--locked` here to assert that the `Cargo.lock` file is up to
@@ -92,6 +94,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run tests
         run: |
           export PATH=$PATH:$HOME/d/protoc/bin
@@ -109,6 +113,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-macos-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run cargo doc
         run: ci/scripts/rust_docs.sh
 
@@ -124,6 +130,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Try to compile when `--no-default-features` is selected
         run: |
           export PATH=$PATH:$HOME/d/protoc/bin
@@ -145,6 +153,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Ballista tests
         run: |
           export PATH=$PATH:$HOME/d/protoc/bin
@@ -162,6 +172,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-macos-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run tests
         shell: bash
         run: |
@@ -181,6 +193,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify that benchmark queries return expected results
         run: |
           cargo test --package ballista-benchmarks --profile release-nonlto --features=ci --locked -- --test-threads=1
@@ -195,7 +209,6 @@ jobs:
           rustup toolchain install stable
           rustup default stable
           rustup component add rustfmt
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
       - name: Run
         run: ci/scripts/rust_fmt.sh
 
@@ -213,6 +226,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: ./.github/actions/setup-macos-builder
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run clippy
         run: ci/scripts/rust_clippy.sh
 
@@ -231,7 +246,6 @@ jobs:
         run: |
           rustup toolchain install stable
           rustup default stable
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
       - name: Install taplo
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -274,6 +288,8 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check vendored DataFusion proto matches pinned crate
         run: ci/scripts/rust_proto_check.sh
 
@@ -293,6 +309,8 @@ jobs:
           rustup toolchain install stable
           rustup default stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check generated config docs match the config registry
         run: ci/scripts/rust_config_docs_check.sh
 
