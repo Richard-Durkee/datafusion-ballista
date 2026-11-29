@@ -136,6 +136,18 @@ does not work.
   executor with a 2 GB pool, but fails in pipelined mode with that pool. Give
   executors more memory, use fewer partitions, or run such queries in staged
   mode.
+  The batches an exchange holds are charged to the pool: those waiting in a
+  producer's queues until a consumer takes them, the rows a hash exchange is
+  coalescing, the batches a reader has received but not yet passed on, and
+  the build side of a broadcast join until the job ends. A producer whose
+  queues hold `ballista.pipelined.queue_budget_bytes`, or that finds the pool
+  full, waits for its consumers to read. Exchange memory cannot be spilled,
+  so it never fails a job: what it cannot wait for, such as a broadcast build
+  side or the first batch of an empty queue, is charged past the pool's
+  limit, and sorts and aggregates sharing the pool spill sooner to make room.
+  Operators that cannot spill, such as the build side of a hash join, can
+  fail with a resources exhausted error sooner than before, since exchange
+  memory now counts against the same pool.
 
 ## Queries over a cached DataFrame
 
@@ -148,12 +160,13 @@ turn caching on, and a full example.
 
 ## Settings
 
-| Setting                                           | Default  | Meaning                                                                                                                                               |
-| ------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ballista.execution.mode`                         | `staged` | `staged` or `pipelined`.                                                                                                                              |
-| `ballista.pipelined.queue_capacity`               | `2`      | Batches each output partition holds before its producer waits for the consumer. Larger values smooth out uneven consumers at the cost of memory.      |
-| `ballista.pipelined.registration_timeout_seconds` | `60`     | How long a consumer waits for its producer task to start, and a producer whose queue is full waits for its consumer to connect, before the job fails. |
-| `ballista.pipelined.stream_window_bytes`          | `524288` | HTTP/2 window of each stream to another executor. Bounds what a stalled stream holds; see Connections above.                                          |
+| Setting                                           | Default    | Meaning                                                                                                                                                                                              |
+| ------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ballista.execution.mode`                         | `staged`   | `staged` or `pipelined`.                                                                                                                                                                             |
+| `ballista.pipelined.queue_capacity`               | `2`        | Batches each output partition holds before its producer waits for the consumer. Larger values smooth out uneven consumers at the cost of memory.                                                     |
+| `ballista.pipelined.queue_budget_bytes`           | `67108864` | Bytes the queues of one producer task hold together before it waits for consumers. A queue that is empty always takes a batch. Queued batches are also charged to the memory pool; see Memory above. |
+| `ballista.pipelined.registration_timeout_seconds` | `60`       | How long a consumer waits for its producer task to start, and a producer whose queue is full waits for its consumer to connect, before the job fails.                                                |
+| `ballista.pipelined.stream_window_bytes`          | `524288`   | HTTP/2 window of each stream to another executor. Bounds what a stalled stream holds; see Connections above.                                                                                         |
 
 `ballista.scheduler.max_partitions_per_task` caps how many partitions each task
 of a pipelined job processes, as it does in staged mode. Adaptive query

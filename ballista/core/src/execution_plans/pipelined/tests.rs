@@ -27,8 +27,14 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{
+    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool,
+};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::expressions::col;
-use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_plan::{ExecutionPlan, Partitioning, SendableRecordBatchStream};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::{StreamExt, TryStreamExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,6 +51,7 @@ use arrow_flight::{
 use crate::client_pool::SharedClient;
 use crate::serving::BoxedFlightStream;
 
+use super::registry::batch_memory_size;
 use super::{PipelinedRegistry, PipelinedShuffleReaderExec, PipelinedShuffleWriterExec};
 use crate::config::{
     BALLISTA_CLIENT_IO_RETRIES_TIMES, BALLISTA_CLIENT_IO_RETRY_WAIT_TIME_MS,
@@ -97,6 +104,38 @@ fn task_ctx(
             .unwrap();
     }
     SessionContext::new_with_config(config).task_ctx()
+}
+
+/// A context like [`task_ctx`] whose tasks draw on `pool`.
+fn task_ctx_with_pool(
+    registry: &Arc<PipelinedRegistry>,
+    queue_capacity: usize,
+    pool: Arc<dyn MemoryPool>,
+) -> Arc<TaskContext> {
+    let mut config = SessionConfig::new_with_ballista().with_extension(registry.clone());
+    config
+        .options_mut()
+        .set(
+            BALLISTA_PIPELINED_QUEUE_CAPACITY,
+            &queue_capacity.to_string(),
+        )
+        .unwrap();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build_arc()
+        .unwrap();
+    SessionContext::new_with_config_rt(config, runtime).task_ctx()
+}
+
+/// Waits up to five seconds for `condition` to hold.
+async fn eventually(condition: impl Fn() -> bool) -> bool {
+    for _ in 0..500 {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    condition()
 }
 
 /// A context for remote reads that retries a failed stream open `retries`
@@ -760,4 +799,201 @@ async fn remote_stream_failure_the_server_answered_is_not_retried() {
 
     assert!(err.to_string().contains("producer failed"), "{err}");
     assert_eq!(*pool.acquired.lock(), BTreeMap::from([(port, 1)]));
+}
+
+/// The build side of a broadcast join is kept whole for every consumer, and
+/// charged to the pool for as long, past the pool's limit if need be. The
+/// producer does not fail; the pool's other consumers see no room and spill.
+#[tokio::test]
+async fn broadcast_output_is_charged_to_the_pool_while_it_is_kept() {
+    let registry = Arc::new(PipelinedRegistry::new(EXECUTOR));
+    let batches: Vec<_> = (0..10).map(|i| batch(i * 100..(i + 1) * 100)).collect();
+    let total: usize = batches.iter().map(batch_memory_size).sum();
+    let limit = total / 2;
+    let writer = writer(0, input(vec![batches]), None, true);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let ctx = task_ctx_with_pool(&registry, 1, pool.clone());
+
+    writer.execute_pipelined(ctx).await.unwrap();
+    assert_eq!(pool.reserved(), total);
+    // A sort sharing the pool now finds no room, so it would spill.
+    let sort = MemoryConsumer::new("sort")
+        .with_can_spill(true)
+        .register(&pool);
+    assert!(sort.try_grow(1).is_err());
+
+    registry.remove_job(&"job".into());
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A spilling operator can fill a `FairSpillPool` up to the room left by
+/// unspillable consumers. An exchange that finds the pool full must not fail
+/// the query: it lets a batch for an empty output through as an overcommit,
+/// and the spiller makes room.
+#[tokio::test]
+async fn exchange_does_not_fail_when_a_spiller_has_filled_the_pool() {
+    let registry = Arc::new(PipelinedRegistry::new(EXECUTOR));
+    let batches: Vec<_> = (0..4).map(|i| batch(i * 100..(i + 1) * 100)).collect();
+    let limit = batch_memory_size(&batches[0]) * 4;
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(limit));
+    let sort = MemoryConsumer::new("sort")
+        .with_can_spill(true)
+        .register(&pool);
+    sort.try_grow(limit).unwrap();
+
+    let writer = writer(0, input(vec![batches]), None, false);
+    let reader = PipelinedShuffleReaderExec::try_new(
+        STAGE,
+        vec![vec![location(0, 0)]],
+        schema(),
+        Partitioning::UnknownPartitioning(1),
+    )
+    .unwrap();
+    let ctx = task_ctx_with_pool(&registry, 8, pool.clone());
+    let producer = tokio::spawn({
+        let ctx = ctx.clone();
+        async move { writer.execute_pipelined(ctx).await }
+    });
+    // Before anything is read, the first batch is queued past the limit: the
+    // overcommit, not a failure and not an uncharged batch.
+    assert!(
+        eventually(|| pool.reserved() > limit).await,
+        "the first batch should be charged past the pool's limit"
+    );
+    assert!(
+        !producer.is_finished(),
+        "the next batch waits for the consumer"
+    );
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_partition(&reader, 0, ctx.clone()),
+    )
+    .await
+    .expect("the exchange should not stall");
+    assert_eq!(keys(&read.unwrap()), (0..400).collect::<Vec<_>>());
+    producer.await.unwrap().unwrap();
+    assert_eq!(pool.reserved(), limit);
+}
+
+/// Queued batches count against the pool, so a producer whose consumer has
+/// not read waits once the pool is full, well before its queue is.
+#[tokio::test]
+async fn queued_batches_hold_the_producer_back_at_the_memory_limit() {
+    let registry = Arc::new(PipelinedRegistry::new(EXECUTOR));
+    let batches: Vec<_> = (0..4).map(|i| batch(i * 100..(i + 1) * 100)).collect();
+    // Room for one batch, in a queue that holds eight.
+    let limit = batch_memory_size(&batches[0]) * 3 / 2;
+    let writer = writer(0, input(vec![batches]), None, false);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let ctx = task_ctx_with_pool(&registry, 8, pool.clone());
+    let reader = PipelinedShuffleReaderExec::try_new(
+        STAGE,
+        vec![vec![location(0, 0)]],
+        schema(),
+        Partitioning::UnknownPartitioning(1),
+    )
+    .unwrap();
+
+    let producer = tokio::spawn({
+        let ctx = ctx.clone();
+        async move { writer.execute_pipelined(ctx).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !producer.is_finished(),
+        "the producer should wait for its consumer at the memory limit"
+    );
+    assert!(pool.reserved() > 0 && pool.reserved() <= limit);
+
+    // Reading from another pool, so the reader's own charge does not
+    // compete with the producer's.
+    let read_ctx = task_ctx(&registry, None);
+    let rows = keys(&read_partition(&reader, 0, read_ctx).await.unwrap());
+    assert_eq!(rows, (0..400).collect::<Vec<_>>());
+    producer.await.unwrap().unwrap();
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// One input partition that yields `batch` and then never ends, so a writer
+/// reading it keeps whatever it has buffered.
+#[derive(Debug)]
+struct OneBatchThenPending(RecordBatch);
+
+impl PartitionStream for OneBatchThenPending {
+    fn schema(&self) -> &SchemaRef {
+        self.0.schema_ref()
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let stream = futures::stream::once(futures::future::ready(Ok(self.0.clone())))
+            .chain(futures::stream::pending());
+        Box::pin(RecordBatchStreamAdapter::new(self.0.schema(), stream))
+    }
+}
+
+/// The rows a hash writer is coalescing are charged too: each output keeps
+/// up to a batch of rows before it sends them. Too few rows to fill a batch
+/// are routed here, so nothing reaches a queue and the pool holds only the
+/// coalescers.
+#[tokio::test]
+async fn hash_writer_charges_the_rows_it_is_coalescing() {
+    let registry = Arc::new(PipelinedRegistry::new(EXECUTOR));
+    let input: Arc<dyn ExecutionPlan> = Arc::new(
+        StreamingTableExec::try_new(
+            schema(),
+            vec![Arc::new(OneBatchThenPending(batch(0..100)))],
+            None,
+            vec![],
+            false,
+            None,
+        )
+        .unwrap(),
+    );
+    let writer = writer(0, input, Some(hash_on_k(2)), false);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let ctx = task_ctx_with_pool(&registry, 2, pool.clone());
+
+    let producer = tokio::spawn(async move { writer.execute_pipelined(ctx).await });
+    assert!(
+        eventually(|| pool.reserved() > 0).await,
+        "buffered rows should be charged"
+    );
+    assert!(!producer.is_finished());
+    // Cancelling the task releases them.
+    producer.abort();
+    let _ = producer.await;
+    assert!(eventually(|| pool.reserved() == 0).await);
+}
+
+/// A reader charges the batches it has received but not yet handed on to
+/// its own pool, and releases them as they are read.
+#[tokio::test]
+async fn reader_charges_received_batches_until_they_are_read() {
+    let registry = Arc::new(PipelinedRegistry::new(EXECUTOR));
+    let batches: Vec<_> = (0..3).map(|i| batch(i * 10..(i + 1) * 10)).collect();
+    let writer = writer(0, input(vec![batches]), None, false);
+    let reader = PipelinedShuffleReaderExec::try_new(
+        STAGE,
+        vec![vec![location(0, 0)]],
+        schema(),
+        Partitioning::UnknownPartitioning(1),
+    )
+    .unwrap();
+    writer
+        .execute_pipelined(task_ctx(&registry, Some(8)))
+        .await
+        .unwrap();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let read_ctx = task_ctx_with_pool(&registry, 8, pool.clone());
+    let stream = reader.execute(0, read_ctx).unwrap();
+    // Not read yet: the batches wait in the reader, charged.
+    assert!(
+        eventually(|| pool.reserved() > 0).await,
+        "received batches should be charged"
+    );
+    let rows = keys(&stream.try_collect::<Vec<_>>().await.unwrap());
+    assert_eq!(rows, (0..30).collect::<Vec<_>>());
+    assert_eq!(pool.reserved(), 0);
 }

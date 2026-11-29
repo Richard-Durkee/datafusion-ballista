@@ -25,11 +25,14 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::TaskContext;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
     ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
-use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
+use datafusion::physical_plan::stream::{
+    RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
+};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream, Statistics,
@@ -37,7 +40,7 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 use log::debug;
 
-use super::registry::PipelinedRegistry;
+use super::registry::{PipelinedRegistry, batch_memory_size};
 use crate::client_pool::{BallistaClientPool, SharedClient};
 use crate::config::{BallistaConfig, HTTP2_MAX_WINDOW_BYTES};
 use crate::error::BallistaError;
@@ -290,6 +293,18 @@ impl ExecutionPlan for PipelinedShuffleReaderExec {
         // each producer executor, with windows sized so that sharing it is
         // safe; see `shared_connection_config`.
         let grpc_config = Arc::new(shared_connection_config(&ballista_config));
+        // Batches received but not yet read are charged to the task's pool,
+        // so its other operators see them. The channel bounds them by count,
+        // at most one per producer in flight plus its capacity, so the charge
+        // is accounting only: it never fails and never waits. The producer's
+        // queues are where a slow reader's backlog waits, under their budget.
+        let reservation = Arc::new(
+            MemoryConsumer::new(format!(
+                "PipelinedShuffleReaderExec[stage {}, partition {partition}]",
+                self.stage_id
+            ))
+            .register(context.memory_pool()),
+        );
         for location in locations {
             let tx = builder.tx();
             let local = registry.clone().filter(|r| {
@@ -304,6 +319,7 @@ impl ExecutionPlan for PipelinedShuffleReaderExec {
             let customize_endpoint = customize_endpoint.clone();
             let client_pool = self.client_pool.clone();
             let output_rows = output_rows.clone();
+            let reservation = reservation.clone();
             builder.spawn(async move {
                 let mut stream = match local {
                     Some(registry) => {
@@ -330,6 +346,7 @@ impl ExecutionPlan for PipelinedShuffleReaderExec {
                 while let Some(batch) = stream.next().await {
                     let batch = batch?;
                     output_rows.add(batch.num_rows());
+                    reservation.grow(batch_memory_size(&batch));
                     if tx.send(Ok(batch)).await.is_err() {
                         // The consumer stopped reading, for example because a
                         // LIMIT was satisfied. Dropping the stream tells the
@@ -344,7 +361,17 @@ impl ExecutionPlan for PipelinedShuffleReaderExec {
                 Ok(())
             });
         }
-        Ok(builder.build())
+        // Released as each batch is read. Batches dropped unread are released
+        // with the reservation, once the stream and its tasks are gone.
+        let stream = builder.build().inspect(move |batch| {
+            if let Ok(batch) = batch {
+                reservation.shrink(batch_memory_size(batch));
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            stream,
+        )))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

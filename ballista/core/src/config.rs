@@ -256,6 +256,11 @@ pub const BALLISTA_EXECUTION_MODE: &str = "ballista.execution.mode";
 /// pipelined stage buffers before its producer waits for the consumer.
 pub const BALLISTA_PIPELINED_QUEUE_CAPACITY: &str = "ballista.pipelined.queue_capacity";
 
+/// Configuration key for how many bytes the output queues of one pipelined
+/// producer task hold, together, before its producer waits for consumers.
+pub const BALLISTA_PIPELINED_QUEUE_BUDGET_BYTES: &str =
+    "ballista.pipelined.queue_budget_bytes";
+
 /// Configuration key for how long a pipelined fetch waits for its producer task
 /// to start on the executor before failing.
 pub const BALLISTA_PIPELINED_REGISTRATION_TIMEOUT_SECONDS: &str =
@@ -683,6 +688,19 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                 .to_string(),
             DataType::UInt64,
             Some(2.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_PIPELINED_QUEUE_BUDGET_BYTES.to_string(),
+            "Bytes the output queues of one pipelined producer task may hold \
+             together before the producer waits for its consumers to read. \
+             Queued batches are charged to the executor's memory pool as well. \
+             An output whose queue is empty always accepts a batch, so a \
+             consumer that is reading is never held up by another \
+             partition's unread data. 0 keeps at most one batch per output per \
+             concurrent sender."
+                .to_string(),
+            DataType::UInt64,
+            Some((64 * 1024 * 1024).to_string()),
         ),
         ConfigEntry::new(
             BALLISTA_PIPELINED_REGISTRATION_TIMEOUT_SECONDS.to_string(),
@@ -1182,6 +1200,12 @@ impl BallistaConfig {
     pub fn pipelined_queue_capacity(&self) -> usize {
         self.get_usize_setting(BALLISTA_PIPELINED_QUEUE_CAPACITY)
             .max(1)
+    }
+
+    /// Returns how many bytes the output queues of one pipelined producer
+    /// task hold together before the producer waits for its consumers.
+    pub fn pipelined_queue_budget_bytes(&self) -> usize {
+        self.get_usize_setting(BALLISTA_PIPELINED_QUEUE_BUDGET_BYTES)
     }
 
     /// Returns how long a pipelined consumer waits for its producer task to
