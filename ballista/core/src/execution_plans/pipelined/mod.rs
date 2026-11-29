@@ -27,6 +27,7 @@
 //! written to disk, and backpressure from a slow consumer stalls its
 //! producer.
 
+pub mod dynamic_filters;
 mod reader;
 pub mod registry;
 mod writer;

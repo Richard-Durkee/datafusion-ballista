@@ -1469,6 +1469,59 @@ message RemoveJobDataParams {
 message RemoveJobDataResult {
 }
 
+// A pipelined task's latest snapshot of a dynamic filter it produces (a
+// TopK threshold or a min/max aggregate bound), sent to the scheduler while
+// the task runs. See `ballista.pipelined.dynamic_filters.enabled`.
+message ReportDynamicFilterParams {
+  string job_id = 1;
+  uint32 stage_id = 2;
+  uint32 task_id = 3;
+  // Position of the filter among those the stage's plan produces, in the
+  // order `dynamic_filters::produced_filters` finds them. The executor resets
+  // each operator's state before running it. That gives a TopK `SortExec` a
+  // filter with a new id (an `AggregateExec` resets its filter in place), so
+  // the scheduler finds the id the filter's consumers know from its own copy
+  // of the stage's plan.
+  uint32 producer_index = 4;
+  // The producer's `DynamicFilterPhysicalExpr`, encoded with datafusion-proto.
+  datafusion.PhysicalExprNode filter = 5;
+  // The producing operator, `SortExec` or `AggregateExec`. The scheduler
+  // drops a report whose operator does not match the one at
+  // `producer_index` in its copy of the plan.
+  string producer_kind = 6;
+}
+
+message ReportDynamicFilterResult {
+}
+
+// The scheduler's merge of every producer task's latest snapshot of a
+// dynamic filter, pushed to an executor running tasks that read the filter.
+message ApplyDynamicFilterParams {
+  string job_id = 1;
+  uint64 filter_id = 2;
+  // Increases with every merge the scheduler sends for this filter, so an
+  // executor can ignore a merge that arrives after a newer one.
+  uint64 version = 3;
+  datafusion.PhysicalExprNode filter = 4;
+  // How many producer snapshots the merge intersects.
+  uint32 snapshots = 5;
+}
+
+// A pipelined task, as the scheduler names it.
+message DynamicFilterTask {
+  uint32 stage_id = 1;
+  uint32 task_id = 2;
+}
+
+message ApplyDynamicFilterResult {
+  // The job's tasks on the executor that hold the merge, or a newer one.
+  repeated DynamicFilterTask applied = 1;
+  // The job's tasks on the executor that do not read the filter. A running
+  // task of the job in neither list has not registered there yet, and the
+  // scheduler sends the merge again, a bounded number of times.
+  repeated DynamicFilterTask not_reading = 2;
+}
+
 message RunningTaskInfo {
   // Per-stage append-order slot; (job_id, stage_id, task_id) is globally
   // unique (see TaskStatus).
@@ -1507,6 +1560,9 @@ service SchedulerGrpc {
   rpc CancelJob (CancelJobParams) returns (CancelJobResult) {}
 
   rpc CleanJobData (CleanJobDataParams) returns (CleanJobDataResult) {}
+
+  // Used by a pipelined task to report a dynamic filter it produces.
+  rpc ReportDynamicFilter (ReportDynamicFilterParams) returns (ReportDynamicFilterResult) {}
 }
 
 service ExecutorGrpc {
@@ -1519,4 +1575,7 @@ service ExecutorGrpc {
   rpc CancelTasks (CancelTasksParams) returns (CancelTasksResult) {}
 
   rpc RemoveJobData (RemoveJobDataParams) returns (RemoveJobDataResult) {}
+
+  // Used by the scheduler to update the dynamic filters of pipelined tasks.
+  rpc ApplyDynamicFilter (ApplyDynamicFilterParams) returns (ApplyDynamicFilterResult) {}
 }

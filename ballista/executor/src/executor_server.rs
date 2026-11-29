@@ -36,19 +36,26 @@ use tonic::{Request, Response, Status};
 
 use ballista_core::error::BallistaError;
 use ballista_core::execution_plans::PipelinedShuffleWriterExec;
+use ballista_core::execution_plans::pipelined::dynamic_filters::{
+    self, FilterRegistration, FilterReporters, ReportFn,
+};
 use ballista_core::extension::EndpointOverrideFn;
+use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
-    CancelTasksParams, CancelTasksResult, ExecutorMetric, ExecutorStatus,
+    ApplyDynamicFilterParams, ApplyDynamicFilterResult, CancelTasksParams,
+    CancelTasksResult, DynamicFilterTask, ExecutorMetric, ExecutorStatus,
     HeartBeatParams, LaunchMultiTaskParams, LaunchMultiTaskResult, LaunchTaskParams,
     LaunchTaskResult, RegisterExecutorParams, RemoveJobDataParams, RemoveJobDataResult,
-    StopExecutorParams, StopExecutorResult, TaskStatus, UpdateTaskStatusParams,
+    ReportDynamicFilterParams, StopExecutorParams, StopExecutorResult, TaskStatus,
+    UpdateTaskStatusParams,
     executor_grpc_server::{ExecutorGrpc, ExecutorGrpcServer},
     executor_metric, executor_status,
     scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::serde::scheduler::TaskDefinition;
 use ballista_core::serde::scheduler::TaskKey;
+use datafusion::physical_plan::ExecutionPlan;
 
 use ballista_core::serde::scheduler::from_proto::{
     get_task_definition, get_task_definition_vec,
@@ -268,6 +275,53 @@ pub struct ExecutorServer<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPl
     override_create_grpc_client_endpoint: Option<EndpointOverrideFn>,
     /// Shared readiness signal reflected by the /readyz probe.
     health: ExecutorHealth,
+    /// Clients pipelined tasks report dynamic filters with, kept apart from
+    /// `schedulers` and built on the runtime the server started on.
+    report_clients: Arc<ReportClients<SchedulerGrpcClient<Channel>>>,
+}
+
+/// Scheduler clients for dynamic filter reports, one per scheduler endpoint,
+/// each built once, on first use, on the runtime given to [`Self::new`].
+///
+/// Tasks run on the executor's CPU-bound runtime, and a tonic channel runs
+/// its worker, and the connection it opens, on the runtime that creates it.
+/// Building report clients on the server's runtime keeps them off the
+/// CPU-bound one and alive as long as the server. They are also kept apart
+/// from the clients that send task statuses and heartbeats, so reports never
+/// share a connection or a cache lock with those.
+pub(crate) struct ReportClients<C> {
+    runtime: Option<tokio::runtime::Handle>,
+    clients: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<C>>>>,
+}
+
+impl<C: Clone + Send + Sync + 'static> ReportClients<C> {
+    /// Clients built on `runtime`, or on the caller's runtime without one.
+    pub(crate) fn new(runtime: Option<tokio::runtime::Handle>) -> Self {
+        Self {
+            runtime,
+            clients: Default::default(),
+        }
+    }
+
+    /// The client for `endpoint`, built with `build` the first time.
+    pub(crate) async fn get<F>(&self, endpoint: &str, build: F) -> Result<C, String>
+    where
+        F: FnOnce() -> Result<C, String> + Send + 'static,
+    {
+        let cell =
+            Arc::clone(self.clients.lock().entry(endpoint.to_owned()).or_default());
+        cell.get_or_try_init(|| async {
+            match &self.runtime {
+                Some(runtime) => runtime
+                    .spawn(async move { build() })
+                    .await
+                    .map_err(|e| e.to_string())?,
+                None => build(),
+            }
+        })
+        .await
+        .cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -314,6 +368,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
             override_create_grpc_client_endpoint,
             metric_collection_policy,
             health,
+            report_clients: Arc::new(ReportClients::new(
+                tokio::runtime::Handle::try_current().ok(),
+            )),
         }
     }
 
@@ -410,6 +467,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
         let task = curator_task.task;
 
         let task_id = task.task_id;
+        let task_attempt_num = task.task_attempt_num;
         let job_id = task.job_id;
         let stage_id = task.stage_id;
         let stage_attempt_num = task.stage_attempt_num;
@@ -423,6 +481,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
         };
 
         let pipelined = plan.downcast_ref::<PipelinedShuffleWriterExec>().is_some();
+        // Kept to find the dynamic filters the task produces and reads; the
+        // executed plan shares their expressions.
+        let dynamic_filter_plan = (pipelined
+            && task
+                .session_config
+                .ballista_config()
+                .pipelined_dynamic_filters_enabled())
+        .then(|| plan.clone());
         let exec = self.executor.execution_engine.create_query_stage_exec(
             job_id.clone(),
             stage_id,
@@ -469,11 +535,31 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
 
                 info!("Execute task  : [{task_identity}]");
 
+                let (filter_registration, filter_reporters) = match &dynamic_filter_plan {
+                    Some(plan) => self.start_dynamic_filters(
+                        &key,
+                        task_attempt_num,
+                        plan,
+                        &task_context,
+                        &curator_task.scheduler_endpoint,
+                    ),
+                    None => (None, None),
+                };
+
                 let task_start = Instant::now();
                 let execution_result = self
                     .executor
                     .execute_query_stage(key.clone(), exec.clone(), task_context)
                     .await;
+                // The last reports go out in the background: waiting for them
+                // would delay the task's status, and a pipelined job cancels a
+                // task that is still running when its final stage completes.
+                if let Some(reporters) = filter_reporters {
+                    tokio::spawn(reporters.finish());
+                }
+                if let Some(registration) = filter_registration {
+                    self.executor.dynamic_filters().unregister(registration);
+                }
                 info!(
                     "Finished task : [{task_identity}] in {:?}",
                     task_start.elapsed()
@@ -569,6 +655,146 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
         };
     }
 }
+
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T, U> {
+    /// Registers the dynamic filters a pipelined task reads, so the
+    /// scheduler's merges reach them, and starts reporting the ones it
+    /// produces. Never waits on the scheduler: its client connects on first
+    /// use, and each report is bounded by a timeout. Failing to reach the
+    /// scheduler only costs the filter: the task runs unfiltered.
+    fn start_dynamic_filters(
+        &self,
+        key: &TaskKey,
+        attempt: usize,
+        plan: &Arc<dyn ExecutionPlan>,
+        task_context: &Arc<TaskContext>,
+        scheduler_endpoint: &str,
+    ) -> (Option<FilterRegistration>, Option<FilterReporters>) {
+        let codec = self.codec.physical_extension_codec_arc();
+        let registry = Arc::clone(self.executor.dynamic_filters());
+        let job_id = key.job_id.to_string();
+        // Every task registers, reading filters or not, so the scheduler
+        // learns which tasks here do not read a filter.
+        let consumed = dynamic_filters::consumed_filters(plan).unwrap_or_else(|e| {
+            warn!("Cannot find the dynamic filters task {key:?} reads: {e}");
+            vec![]
+        });
+        let registration = registry.register(
+            &job_id,
+            (key.stage_id as u32, key.task_id as u32),
+            attempt as u32,
+            consumed,
+            task_context,
+            codec.as_ref(),
+        );
+        if registry.reports_unsupported(&job_id) {
+            return (registration, None);
+        }
+        let produced = match dynamic_filters::produced_filters(plan) {
+            Ok(produced) if !produced.is_empty() => produced,
+            Ok(_) => return (registration, None),
+            Err(e) => {
+                warn!("Cannot find the dynamic filters task {key:?} produces: {e}");
+                return (registration, None);
+            }
+        };
+        let report_clients = Arc::clone(&self.report_clients);
+        let scheduler_endpoint = scheduler_endpoint.to_owned();
+        let override_endpoint = self.override_create_grpc_client_endpoint.clone();
+        let (max_encoding, max_decoding) = (
+            self.grpc_max_encoding_message_size,
+            self.grpc_max_decoding_message_size,
+        );
+        let (stage_id, task_id) = (key.stage_id as u32, key.task_id as u32);
+        let report: ReportFn = Arc::new(move |producer_index, producer_kind, filter| {
+            let report_clients = Arc::clone(&report_clients);
+            let scheduler_endpoint = scheduler_endpoint.clone();
+            let override_endpoint = override_endpoint.clone();
+            let registry = Arc::clone(&registry);
+            let job_id = job_id.clone();
+            Box::pin(async move {
+                if registry.reports_unsupported(&job_id) {
+                    return;
+                }
+                let endpoint = scheduler_endpoint.clone();
+                let scheduler = report_clients
+                    .get(&scheduler_endpoint, move || {
+                        lazy_scheduler_client(
+                            &endpoint,
+                            override_endpoint.as_ref(),
+                            max_encoding,
+                            max_decoding,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .await;
+                let mut scheduler = match scheduler {
+                    Ok(scheduler) => scheduler,
+                    Err(e) => {
+                        warn!("Cannot report a dynamic filter: {e}");
+                        return;
+                    }
+                };
+                let params = ReportDynamicFilterParams {
+                    job_id: job_id.clone(),
+                    stage_id,
+                    task_id,
+                    producer_index,
+                    filter: Some(filter),
+                    producer_kind: producer_kind.to_owned(),
+                };
+                match tokio::time::timeout(
+                    DYNAMIC_FILTER_REPORT_TIMEOUT,
+                    scheduler.report_dynamic_filter(params),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => {
+                        if registry.mark_reports_unsupported(&job_id) {
+                            warn!(
+                                "The scheduler does not accept dynamic filters; \
+                                 job {job_id} stops reporting them"
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => warn!("Failed to report a dynamic filter: {e}"),
+                    Err(_) => warn!("Reporting a dynamic filter timed out"),
+                }
+            })
+        });
+        (
+            registration,
+            Some(FilterReporters::start(produced, codec, report)),
+        )
+    }
+}
+
+/// A client of the scheduler at `scheduler_endpoint` that connects on first
+/// use.
+fn lazy_scheduler_client(
+    scheduler_endpoint: &str,
+    override_endpoint: Option<&EndpointOverrideFn>,
+    max_encoding_message_size: usize,
+    max_decoding_message_size: usize,
+) -> Result<SchedulerGrpcClient<Channel>, BallistaError> {
+    let mut endpoint =
+        create_grpc_client_endpoint(format!("http://{scheduler_endpoint}"), None)?;
+    if let Some(override_fn) = override_endpoint {
+        endpoint = override_fn(endpoint).map_err(|e| {
+            BallistaError::GrpcConnectionError(format!(
+                "Failed to customize endpoint for scheduler {scheduler_endpoint}: {e}"
+            ))
+        })?;
+    }
+    Ok(SchedulerGrpcClient::new(endpoint.connect_lazy())
+        .max_encoding_message_size(max_encoding_message_size)
+        .max_decoding_message_size(max_decoding_message_size))
+}
+
+/// How long a pipelined task waits for the scheduler to take a dynamic
+/// filter report.
+const DYNAMIC_FILTER_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Heartbeater will run forever until a shutdown notification received.
 struct Heartbeater<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> {
@@ -917,6 +1143,39 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorGrpc
         Ok(Response::new(CancelTasksResult { cancelled }))
     }
 
+    async fn apply_dynamic_filter(
+        &self,
+        request: Request<ApplyDynamicFilterParams>,
+    ) -> Result<Response<ApplyDynamicFilterResult>, Status> {
+        let ApplyDynamicFilterParams {
+            job_id,
+            filter_id,
+            version,
+            filter,
+            snapshots,
+        } = request.into_inner();
+        let filter =
+            filter.ok_or_else(|| Status::invalid_argument("missing dynamic filter"))?;
+        let outcome = self.executor.dynamic_filters().apply(
+            &job_id,
+            filter_id,
+            version,
+            snapshots as usize,
+            filter,
+            self.codec.physical_extension_codec(),
+        );
+        let tasks = |slots: Vec<(u32, u32)>| {
+            slots
+                .into_iter()
+                .map(|(stage_id, task_id)| DynamicFilterTask { stage_id, task_id })
+                .collect()
+        };
+        Ok(Response::new(ApplyDynamicFilterResult {
+            applied: tasks(outcome.applied),
+            not_reading: tasks(outcome.not_reading),
+        }))
+    }
+
     async fn remove_job_data(
         &self,
         request: Request<RemoveJobDataParams>,
@@ -1077,5 +1336,38 @@ mod test {
             values(executor_memory_metrics(&metrics)),
             vec![executor_metric::Metric::MemoryPoolReserved(0)]
         );
+    }
+
+    /// Report clients are built once per endpoint, on the runtime the server
+    /// gave them, whichever runtime asks.
+    #[test]
+    fn report_clients_are_built_once_on_the_servers_runtime() {
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("server-runtime")
+            .enable_all()
+            .build()
+            .unwrap();
+        let clients: ReportClients<String> =
+            ReportClients::new(Some(server_runtime.handle().clone()));
+        let task_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let built = task_runtime.block_on(async {
+            let first = clients
+                .get("scheduler:50050", || {
+                    Ok(std::thread::current().name().unwrap_or_default().to_owned())
+                })
+                .await
+                .unwrap();
+            let second = clients
+                .get("scheduler:50050", || panic!("built once"))
+                .await
+                .unwrap();
+            assert_eq!(first, second);
+            first
+        });
+        assert_eq!(built, "server-runtime");
     }
 }

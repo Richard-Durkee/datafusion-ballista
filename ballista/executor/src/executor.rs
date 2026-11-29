@@ -29,6 +29,7 @@ use ballista_core::JobId;
 use ballista_core::RuntimeProducer;
 use ballista_core::error::BallistaError;
 use ballista_core::execution_plans::PipelinedRegistry;
+use ballista_core::execution_plans::pipelined::dynamic_filters::DynamicFilterRegistry;
 use ballista_core::registry::BallistaFunctionRegistry;
 use ballista_core::serde::protobuf::{ExecutorRegistration, ShuffleWritePartition};
 use ballista_core::serde::scheduler::TaskKey;
@@ -120,6 +121,11 @@ pub struct Executor {
     /// The runtime each pipelined job's tasks here share, by job id. See
     /// [`Executor::produce_runtime_for_pipelined_task`].
     pipelined_runtimes: Arc<parking_lot::Mutex<HashMap<String, Weak<RuntimeEnv>>>>,
+
+    /// The dynamic filters the pipelined tasks running here read, updated by
+    /// the scheduler. See
+    /// [`ballista_core::execution_plans::pipelined::dynamic_filters`].
+    dynamic_filters: Arc<DynamicFilterRegistry>,
 }
 
 impl Executor {
@@ -173,6 +179,7 @@ impl Executor {
             memory_metrics: None,
             pipelined_registry,
             pipelined_runtimes: Default::default(),
+            dynamic_filters: Default::default(),
         }
     }
     /// Creates new Executor with default `ExecutionEngine`.
@@ -364,6 +371,11 @@ impl Executor {
         &self.pipelined_registry
     }
 
+    /// The dynamic filters the pipelined tasks running on this executor read.
+    pub fn dynamic_filters(&self) -> &Arc<DynamicFilterRegistry> {
+        &self.dynamic_filters
+    }
+
     /// Forgets the pipelined outputs of `job_id`, or of just `stage_ids` when
     /// given, once the scheduler has cleaned the job up. Removing the whole job
     /// also drops the state the execution engine keeps for it, such as cached
@@ -371,6 +383,7 @@ impl Executor {
     pub fn remove_pipelined_job_data(&self, job_id: &JobId, stage_ids: &[u32]) {
         if stage_ids.is_empty() {
             self.pipelined_registry.remove_job(job_id);
+            self.dynamic_filters.remove_job(job_id.as_str());
             self.pipelined_runtimes.lock().remove(job_id.as_str());
             self.execution_engine.remove_job(job_id.as_str());
         } else {

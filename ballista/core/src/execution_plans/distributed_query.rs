@@ -1616,6 +1616,13 @@ mod test {
         ) -> GrpcResult<CleanJobDataResult> {
             not_called()
         }
+
+        async fn report_dynamic_filter(
+            &self,
+            _: Request<crate::serde::protobuf::ReportDynamicFilterParams>,
+        ) -> GrpcResult<crate::serde::protobuf::ReportDynamicFilterResult> {
+            not_called()
+        }
     }
 
     fn job_submission() -> ExecuteQueryParams {

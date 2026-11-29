@@ -16,6 +16,7 @@
 // under the License.
 
 use axum::extract::ConnectInfo;
+use ballista_core::JobId;
 use ballista_core::config::BALLISTA_JOB_NAME;
 use ballista_core::error::{BallistaError, Result as BResult};
 use ballista_core::extension::SessionConfigHelperExt;
@@ -30,9 +31,10 @@ use ballista_core::serde::protobuf::{
     GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult, HeartBeatParams,
     HeartBeatResult, JobStatus, KeyValuePair, PollWorkParams, PollWorkResult,
     RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
-    RemoveSessionResult, TaskDefinition, TaskStatus, UpdateTaskStatusParams,
-    UpdateTaskStatusResult, execute_query_failure_result, execute_query_result,
-    executor_metric::Metric, task_status,
+    RemoveSessionResult, ReportDynamicFilterParams, ReportDynamicFilterResult,
+    TaskDefinition, TaskStatus, UpdateTaskStatusParams, UpdateTaskStatusResult,
+    execute_query_failure_result, execute_query_result, executor_metric::Metric,
+    job_status, task_status,
 };
 use ballista_core::serde::scheduler::ExecutorMetadata;
 use ballista_core::version;
@@ -411,6 +413,58 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             })?;
 
         Ok(Response::new(UpdateTaskStatusResult { success: true }))
+    }
+
+    async fn report_dynamic_filter(
+        &self,
+        request: Request<ReportDynamicFilterParams>,
+    ) -> Result<Response<ReportDynamicFilterResult>, Status> {
+        let ReportDynamicFilterParams {
+            job_id,
+            stage_id,
+            task_id,
+            producer_index,
+            filter,
+            producer_kind,
+        } = request.into_inner();
+        let job_id: JobId = job_id.into();
+        let Some(filter) = filter else {
+            return Err(Status::invalid_argument("missing dynamic filter"));
+        };
+        let Some(graph) = self.state.task_manager.get_active_execution_graph(&job_id)
+        else {
+            return Ok(Response::new(ReportDynamicFilterResult {}));
+        };
+        let push = {
+            let graph = graph.read().await;
+            // A report that arrives after the job finished is dropped, so it
+            // does not bring back the filters the job's clean-up removed.
+            if !matches!(graph.status().status, Some(job_status::Status::Running(_))) {
+                return Ok(Response::new(ReportDynamicFilterResult {}));
+            }
+            if graph.as_pipelined().is_none() {
+                return Err(Status::failed_precondition(format!(
+                    "job {job_id} is not pipelined"
+                )));
+            }
+            self.state.dynamic_filters.report(
+                &job_id,
+                stage_id,
+                task_id,
+                producer_index,
+                &producer_kind,
+                filter,
+                &**graph,
+            )
+        };
+        if let Some(filter_id) = push {
+            tokio::spawn(crate::state::dynamic_filters::push_dynamic_filter(
+                Arc::clone(&self.state),
+                job_id,
+                filter_id,
+            ));
+        }
+        Ok(Response::new(ReportDynamicFilterResult {}))
     }
 
     async fn create_update_session(

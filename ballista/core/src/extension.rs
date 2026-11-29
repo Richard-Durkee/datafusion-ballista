@@ -880,6 +880,9 @@ impl SessionConfigHelperExt for SessionConfig {
             // forever. Keep these local dynamic expressions disabled. Ballista's
             // opt-in runtime-filter hub transports independent completed join
             // summaries; it does not populate DataFusion's dynamic expressions.
+            // A pipelined job can turn TopK and min/max filters back on with
+            // `ballista.pipelined.dynamic_filters.enabled`, which has the
+            // scheduler carry them between tasks.
             //
             // See https://github.com/apache/datafusion-ballista/issues/1375
             .set_bool("datafusion.optimizer.enable_dynamic_filter_pushdown", false)

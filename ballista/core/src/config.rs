@@ -266,6 +266,12 @@ pub const BALLISTA_PIPELINED_REGISTRATION_TIMEOUT_SECONDS: &str =
 pub const BALLISTA_PIPELINED_STREAM_WINDOW_BYTES: &str =
     "ballista.pipelined.stream_window_bytes";
 
+/// Configuration key that lets a pipelined job carry DataFusion's TopK and
+/// min/max aggregate dynamic filters between its tasks through the
+/// scheduler. See [`BallistaConfig::pipelined_dynamic_filters_enabled`].
+pub const BALLISTA_PIPELINED_DYNAMIC_FILTERS_ENABLED: &str =
+    "ballista.pipelined.dynamic_filters.enabled";
+
 /// The largest flow-control window HTTP/2 allows, for a stream or a
 /// connection.
 pub const HTTP2_MAX_WINDOW_BYTES: u32 = (1 << 31) - 1;
@@ -709,6 +715,17 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                 .to_string(),
             DataType::UInt64,
             Some((512 * 1024).to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_PIPELINED_DYNAMIC_FILTERS_ENABLED.to_string(),
+            "Experimental. In a pipelined job, plans DataFusion's TopK and \
+             min/max aggregate dynamic filters, and has the scheduler forward \
+             each filter's updates from the tasks that produce it to every task \
+             whose scan reads it, in any stage. Join dynamic filters stay off. \
+             No effect on staged jobs."
+                .to_string(),
+            DataType::Boolean,
+            Some(false.to_string()),
         ),
         ConfigEntry::new(
             BALLISTA_SKEW_JOIN_ENABLED.to_string(),
@@ -1203,6 +1220,20 @@ impl BallistaConfig {
                 HTTP2_DEFAULT_WINDOW_BYTES as usize,
                 HTTP2_MAX_WINDOW_BYTES as usize,
             ) as u32
+    }
+
+    /// Returns the job name (`ballista.job.name`), if set.
+    pub fn job_name(&self) -> Option<String> {
+        self.settings
+            .get(BALLISTA_JOB_NAME)
+            .map(|name| name.to_string())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Whether a pipelined job plans TopK and min/max aggregate dynamic
+    /// filters and forwards their updates between its tasks.
+    pub fn pipelined_dynamic_filters_enabled(&self) -> bool {
+        self.get_bool_setting(BALLISTA_PIPELINED_DYNAMIC_FILTERS_ENABLED)
     }
 
     /// Returns the target post-coalesce partition byte size in bytes

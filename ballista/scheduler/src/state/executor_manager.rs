@@ -219,6 +219,23 @@ impl ExecutorManager {
         Ok(())
     }
 
+    /// Sends a merged dynamic filter of a pipelined job to `executor_id`.
+    /// Returns which of the job's tasks there took it.
+    pub(crate) async fn send_dynamic_filter(
+        &self,
+        executor_id: &str,
+        params: protobuf::ApplyDynamicFilterParams,
+    ) -> std::result::Result<protobuf::ApplyDynamicFilterResult, tonic::Status> {
+        let mut client = self
+            .get_client(executor_id, &self.grpc_client_config)
+            .await
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        client
+            .apply_dynamic_filter(params)
+            .await
+            .map(|response| response.into_inner())
+    }
+
     /// Send rpc to Executors to clean up the job data by delayed clean_up_interval seconds
     pub(crate) fn clean_up_job_data_delayed(
         &self,

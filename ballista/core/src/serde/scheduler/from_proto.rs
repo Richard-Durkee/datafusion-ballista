@@ -478,6 +478,11 @@ pub fn get_task_definition<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     codec: BallistaCodec<T, U>,
 ) -> Result<TaskDefinition, BallistaError> {
     let session_config = session_config.update_from_key_value_pair(&task.props);
+    // Restoring options in order can turn join dynamic filters back on.
+    let session_config =
+        crate::execution_plans::pipelined::dynamic_filters::with_pipelined_dynamic_filter_options(
+            session_config,
+        );
     let runtime = produce_runtime(&session_config)?;
 
     let function_registry = Arc::new(BallistaFunctionRegistry {
@@ -551,6 +556,11 @@ pub fn get_task_definition_vec<
     codec: BallistaCodec<T, U>,
 ) -> Result<Vec<TaskDefinition>, BallistaError> {
     let session_config = session_config.update_from_key_value_pair(&multi_task.props);
+    // Restoring options in order can turn join dynamic filters back on.
+    let session_config =
+        crate::execution_plans::pipelined::dynamic_filters::with_pipelined_dynamic_filter_options(
+            session_config,
+        );
     let runtime = runtime_producer(&session_config)?;
 
     let function_registry = Arc::new(BallistaFunctionRegistry {

@@ -55,6 +55,8 @@ pub(crate) mod cache_linker;
 /// Cross-job registry of materialized `DataFrame::cache()` results.
 pub mod cache_registry;
 mod distributed_explain;
+// Documented in the module itself.
+pub mod dynamic_filters;
 /// Execution graph representation and management.
 pub mod execution_graph;
 /// DOT format export for execution graphs.
@@ -146,6 +148,8 @@ pub struct SchedulerState<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPl
     /// [`Admission`](crate::scheduler_server::event::Admission). Held here so
     /// a cache rebuild can be admitted too.
     pub(crate) admissions: Arc<AtomicUsize>,
+    /// Merges the dynamic filters that pipelined tasks report.
+    pub(crate) dynamic_filters: Arc<dynamic_filters::DynamicFilterHub>,
 }
 
 impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T, U> {
@@ -173,6 +177,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
             cache_state: cluster.cache_state(),
             cache_linker: Default::default(),
             admissions: Default::default(),
+            dynamic_filters: Default::default(),
             job_id_generator: config
                 .job_id_generator
                 .clone()
@@ -222,6 +227,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
             cache_state: cluster.cache_state(),
             cache_linker: Default::default(),
             admissions: Default::default(),
+            dynamic_filters: Default::default(),
             job_id_generator: config
                 .job_id_generator
                 .clone()
@@ -663,6 +669,16 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
                  --scheduler-policy push-staged)"
                     .to_owned(),
             ));
+        } else if pipelined
+            && session_ctx
+                .state()
+                .config()
+                .ballista_config()
+                .pipelined_dynamic_filters_enabled()
+        {
+            Arc::new(SessionContext::new_with_state(
+                with_pipelined_dynamic_filters(session_ctx.state()),
+            ))
         } else {
             session_ctx
         };
@@ -717,6 +733,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
                 self.config.finished_job_data_clean_up_interval_seconds,
             );
         }
+        self.dynamic_filters.remove_job(&job_id);
         self.task_manager.clean_up_job_delayed(
             job_id,
             self.config.finished_job_state_clean_up_interval_seconds,
@@ -726,11 +743,29 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
     /// Spawn a delayed future to clean up job data on both Scheduler and Executors
     pub(crate) fn clean_up_failed_job(&self, job_id: JobId) {
         self.executor_manager.clean_up_job_data(job_id.clone());
+        self.dynamic_filters.remove_job(&job_id);
         self.task_manager.clean_up_job_delayed(
             job_id,
             self.config.finished_job_state_clean_up_interval_seconds,
         );
     }
+}
+
+/// Turns DataFusion's TopK and min/max aggregate dynamic filters back on for
+/// a pipelined job whose session asks for
+/// `ballista.pipelined.dynamic_filters.enabled`, with join filters off.
+/// Ballista turns them all off for every session (see
+/// `ballista_core::extension`), because a filter whose producer and consumer
+/// land in different tasks is never populated across them. A pipelined job
+/// instead has the scheduler forward the filter (see
+/// [`dynamic_filters`](crate::state::dynamic_filters)).
+fn with_pipelined_dynamic_filters(
+    mut state: datafusion::execution::SessionState,
+) -> datafusion::execution::SessionState {
+    ballista_core::execution_plans::pipelined::dynamic_filters::set_pipelined_dynamic_filter_options(
+        state.config_mut().options_mut(),
+    );
+    state
 }
 
 #[cfg(test)]

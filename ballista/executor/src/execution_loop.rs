@@ -736,6 +736,14 @@ mod tests {
         ) -> GrpcResult<CleanJobDataResult> {
             not_called()
         }
+
+        async fn report_dynamic_filter(
+            &self,
+            _: Request<ballista_core::serde::protobuf::ReportDynamicFilterParams>,
+        ) -> GrpcResult<ballista_core::serde::protobuf::ReportDynamicFilterResult>
+        {
+            not_called()
+        }
     }
 
     /// A task the scheduler charged `vcores_consumed` vcores for, with a plan

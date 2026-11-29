@@ -2174,6 +2174,78 @@ pub struct RemoveJobDataParams {
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RemoveJobDataResult {}
+/// A pipelined task's latest snapshot of a dynamic filter it produces (a
+/// TopK threshold or a min/max aggregate bound), sent to the scheduler while
+/// the task runs. See `ballista.pipelined.dynamic_filters.enabled`.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReportDynamicFilterParams {
+    #[prost(string, tag = "1")]
+    pub job_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub stage_id: u32,
+    #[prost(uint32, tag = "3")]
+    pub task_id: u32,
+    /// Position of the filter among those the stage's plan produces, in the
+    /// order `dynamic_filters::produced_filters` finds them. The executor resets
+    /// each operator's state before running it. That gives a TopK `SortExec` a
+    /// filter with a new id (an `AggregateExec` resets its filter in place), so
+    /// the scheduler finds the id the filter's consumers know from its own copy
+    /// of the stage's plan.
+    #[prost(uint32, tag = "4")]
+    pub producer_index: u32,
+    /// The producer's `DynamicFilterPhysicalExpr`, encoded with datafusion-proto.
+    #[prost(message, optional, tag = "5")]
+    pub filter: ::core::option::Option<::datafusion_proto::protobuf::PhysicalExprNode>,
+    /// The producing operator, `SortExec` or `AggregateExec`. The scheduler
+    /// drops a report whose operator does not match the one at
+    /// `producer_index` in its copy of the plan.
+    #[prost(string, tag = "6")]
+    pub producer_kind: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReportDynamicFilterResult {}
+/// The scheduler's merge of every producer task's latest snapshot of a
+/// dynamic filter, pushed to an executor running tasks that read the filter.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApplyDynamicFilterParams {
+    #[prost(string, tag = "1")]
+    pub job_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub filter_id: u64,
+    /// Increases with every merge the scheduler sends for this filter, so an
+    /// executor can ignore a merge that arrives after a newer one.
+    #[prost(uint64, tag = "3")]
+    pub version: u64,
+    #[prost(message, optional, tag = "4")]
+    pub filter: ::core::option::Option<::datafusion_proto::protobuf::PhysicalExprNode>,
+    /// How many producer snapshots the merge intersects.
+    #[prost(uint32, tag = "5")]
+    pub snapshots: u32,
+}
+/// A pipelined task, as the scheduler names it.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DynamicFilterTask {
+    #[prost(uint32, tag = "1")]
+    pub stage_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub task_id: u32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ApplyDynamicFilterResult {
+    /// The job's tasks on the executor that hold the merge, or a newer one.
+    #[prost(message, repeated, tag = "1")]
+    pub applied: ::prost::alloc::vec::Vec<DynamicFilterTask>,
+    /// The job's tasks on the executor that do not read the filter. A running
+    /// task of the job in neither list has not registered there yet, and the
+    /// scheduler sends the merge again, a bounded number of times.
+    #[prost(message, repeated, tag = "2")]
+    pub not_reading: ::prost::alloc::vec::Vec<DynamicFilterTask>,
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RunningTaskInfo {
@@ -2782,6 +2854,36 @@ pub mod scheduler_grpc_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Used by a pipelined task to report a dynamic filter it produces.
+        pub async fn report_dynamic_filter(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReportDynamicFilterParams>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReportDynamicFilterResult>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/ballista.protobuf.SchedulerGrpc/ReportDynamicFilter",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "ballista.protobuf.SchedulerGrpc",
+                        "ReportDynamicFilter",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -2887,6 +2989,14 @@ pub mod scheduler_grpc_server {
             request: tonic::Request<super::CleanJobDataParams>,
         ) -> std::result::Result<
             tonic::Response<super::CleanJobDataResult>,
+            tonic::Status,
+        >;
+        /// Used by a pipelined task to report a dynamic filter it produces.
+        async fn report_dynamic_filter(
+            &self,
+            request: tonic::Request<super::ReportDynamicFilterParams>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReportDynamicFilterResult>,
             tonic::Status,
         >;
     }
@@ -3561,6 +3671,52 @@ pub mod scheduler_grpc_server {
                     };
                     Box::pin(fut)
                 }
+                "/ballista.protobuf.SchedulerGrpc/ReportDynamicFilter" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReportDynamicFilterSvc<T: SchedulerGrpc>(pub Arc<T>);
+                    impl<
+                        T: SchedulerGrpc,
+                    > tonic::server::UnaryService<super::ReportDynamicFilterParams>
+                    for ReportDynamicFilterSvc<T> {
+                        type Response = super::ReportDynamicFilterResult;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ReportDynamicFilterParams>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SchedulerGrpc>::report_dynamic_filter(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReportDynamicFilterSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
                 _ => {
                     Box::pin(async move {
                         let mut response = http::Response::new(
@@ -3820,6 +3976,36 @@ pub mod executor_grpc_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Used by the scheduler to update the dynamic filters of pipelined tasks.
+        pub async fn apply_dynamic_filter(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ApplyDynamicFilterParams>,
+        ) -> std::result::Result<
+            tonic::Response<super::ApplyDynamicFilterResult>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/ballista.protobuf.ExecutorGrpc/ApplyDynamicFilter",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "ballista.protobuf.ExecutorGrpc",
+                        "ApplyDynamicFilter",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -3868,6 +4054,14 @@ pub mod executor_grpc_server {
             request: tonic::Request<super::RemoveJobDataParams>,
         ) -> std::result::Result<
             tonic::Response<super::RemoveJobDataResult>,
+            tonic::Status,
+        >;
+        /// Used by the scheduler to update the dynamic filters of pipelined tasks.
+        async fn apply_dynamic_filter(
+            &self,
+            request: tonic::Request<super::ApplyDynamicFilterParams>,
+        ) -> std::result::Result<
+            tonic::Response<super::ApplyDynamicFilterResult>,
             tonic::Status,
         >;
     }
@@ -4158,6 +4352,52 @@ pub mod executor_grpc_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = RemoveJobDataSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/ballista.protobuf.ExecutorGrpc/ApplyDynamicFilter" => {
+                    #[allow(non_camel_case_types)]
+                    struct ApplyDynamicFilterSvc<T: ExecutorGrpc>(pub Arc<T>);
+                    impl<
+                        T: ExecutorGrpc,
+                    > tonic::server::UnaryService<super::ApplyDynamicFilterParams>
+                    for ApplyDynamicFilterSvc<T> {
+                        type Response = super::ApplyDynamicFilterResult;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ApplyDynamicFilterParams>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ExecutorGrpc>::apply_dynamic_filter(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ApplyDynamicFilterSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
