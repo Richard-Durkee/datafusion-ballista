@@ -1303,6 +1303,15 @@ mod test {
         assert_event(case, &job_id, &metrics_collector, MetricEventKind::Failed);
         assert_eq!(test.active_job_number(), 0, "{case}");
 
+        // The subscriber first hears that the job is queued, then that it failed.
+        let queued = rx
+            .recv()
+            .await
+            .expect("subscriber must be told the job is queued");
+        assert!(
+            matches!(queued.status, Some(job_status::Status::Queued(_))),
+            "{case}: the subscriber first saw {queued:?}"
+        );
         let subscriber_status = rx.recv().await.expect("subscriber must be notified");
         assert!(
             matches!(

@@ -1693,6 +1693,41 @@ mod test {
         Ok(())
     }
 
+    /// A push client needs its job id to cancel the job, so the first status
+    /// it gets is sent when the job is queued, not at its first state change.
+    #[tokio::test]
+    async fn execute_query_push_first_reports_the_queued_job() -> Result<(), BallistaError>
+    {
+        let scheduler = test_scheduler().await?;
+
+        let request = job_submission(select_one().await, BALLISTA_VERSION);
+        let Ok(response) = scheduler.execute_query_push(request).await else {
+            panic!("a client with the same version should be accepted");
+        };
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures::StreamExt::next(&mut response.into_inner()),
+        )
+        .await
+        .expect("the scheduler should send a status once the job is queued")
+        .expect("the status stream should not end before the job does")
+        .expect("the first status should not be an error")
+        .status
+        .expect("the first status should name the job");
+
+        assert!(!first.job_id.is_empty());
+        assert!(
+            matches!(
+                first.status,
+                Some(ballista_core::serde::protobuf::job_status::Status::Queued(
+                    _
+                ))
+            ),
+            "{first:?}"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(feature = "substrait")]
     async fn test_substrait_compatibility() -> Result<(), BallistaError> {
