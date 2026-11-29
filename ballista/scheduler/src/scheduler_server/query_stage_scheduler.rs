@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ballista_core::serde::protobuf::TaskStatus;
-use ballista_core::serde::protobuf::{FailedJob, JobStatus, job_status};
+use ballista_core::serde::protobuf::{FailedJob, JobStatus, QueuedJob, job_status};
 use ballista_core::serde::scheduler::PartitionLocation;
 use ballista_core::utils::panic_payload_message;
 use ballista_core::{JobId, JobStatusSubscriber};
@@ -497,6 +497,20 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
             return;
         }
 
+        // A push client learns its job id from the first status it gets, and
+        // needs it to cancel the job. Planning and the first task can take a
+        // long time, so tell it now rather than at the first state change.
+        if let Some(subscriber) = &subscriber {
+            notify(
+                subscriber,
+                JobStatus {
+                    job_id: job_id.clone().into(),
+                    job_name: job_name.clone(),
+                    status: Some(job_status::Status::Queued(QueuedJob { queued_at })),
+                },
+            );
+        }
+
         let state = self.state.clone();
         tokio::spawn(async move {
             // Held until planning has registered the job as running, or
@@ -960,17 +974,24 @@ fn notify_planning_failed(
     queued_at: u64,
 ) {
     let timestamp = timestamp_millis();
-    let job_status = JobStatus {
-        job_id: job_id.clone().into(),
-        job_name,
-        status: Some(job_status::Status::Failed(FailedJob {
-            error,
-            queued_at,
-            started_at: timestamp,
-            ended_at: timestamp,
-        })),
-    };
+    notify(
+        subscriber,
+        JobStatus {
+            job_id: job_id.clone().into(),
+            job_name,
+            status: Some(job_status::Status::Failed(FailedJob {
+                error,
+                queued_at,
+                started_at: timestamp,
+                ended_at: timestamp,
+            })),
+        },
+    );
+}
 
+/// Sends `job_status` to a job status subscriber without waiting.
+fn notify(subscriber: &JobStatusSubscriber, job_status: JobStatus) {
+    let job_id = job_status.job_id.clone();
     if matches!(subscriber.try_send(job_status), Err(TrySendError::Full(_))) {
         error!(
             "jobs notification subscriber for job {} is blocked, can't deliver status update, job notification will be missed",
