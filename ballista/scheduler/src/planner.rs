@@ -54,6 +54,7 @@ use log::debug;
 use crate::physical_optimizer::join_selection::{
     collect_left_broadcast_safe, should_swap_join_order,
 };
+use crate::physical_optimizer::scan_partition_sizing::SizeScanPartitionsByBytes;
 use crate::state::task_builder::branch_splits;
 
 type PartialQueryStageResult = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn ShuffleWriter>>);
@@ -97,6 +98,20 @@ impl DefaultDistributedPlanner {
             optimizer_ensure_requirements:
                 datafusion::physical_optimizer::ensure_requirements::EnsureRequirements::default(),
         }
+    }
+}
+
+impl DefaultDistributedPlanner {
+    /// Re-enforces the requirements of a stage's input. `EnsureRequirements`
+    /// splits file scans back to `target_partitions`, so the scans are sized
+    /// by their input bytes again afterwards.
+    fn ensure_requirements(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let input = self.optimizer_ensure_requirements.optimize(input, config)?;
+        SizeScanPartitionsByBytes::new().optimize(input, config)
     }
 }
 
@@ -288,7 +303,7 @@ impl DefaultDistributedPlanner {
 
         if let Some(_coalesce) = execution_plan.downcast_ref::<CoalescePartitionsExec>() {
             let input = children[0].clone();
-            let input = self.optimizer_ensure_requirements.optimize(input, config)?;
+            let input = self.ensure_requirements(input, config)?;
             let shuffle_writer = create_shuffle_writer_with_config(
                 job_id,
                 self.next_stage_id(),
@@ -333,8 +348,7 @@ impl DefaultDistributedPlanner {
                 // each partition holds, so it cannot be dropped.
                 Partitioning::Hash(_, _) | Partitioning::Range(_) => {
                     let input = children[0].clone();
-                    let input =
-                        self.optimizer_ensure_requirements.optimize(input, config)?;
+                    let input = self.ensure_requirements(input, config)?;
 
                     let shuffle_writer = create_shuffle_writer_with_config(
                         job_id,
@@ -359,7 +373,7 @@ impl DefaultDistributedPlanner {
             execution_plan.downcast_ref::<PartitionIdRepartitionExec>()
         {
             let input = children[0].clone();
-            let input = self.optimizer_ensure_requirements.optimize(input, config)?;
+            let input = self.ensure_requirements(input, config)?;
 
             let shuffle_writer = create_shuffle_writer_with_config(
                 job_id,

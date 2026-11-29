@@ -17,6 +17,7 @@
 use crate::cache::is_external_stage_id;
 use crate::physical_optimizer::file_group_balance::BalanceAndPruneFileGroups;
 use crate::physical_optimizer::filter_pushdown::FilterPushdown;
+use crate::physical_optimizer::scan_partition_sizing::SizeScanPartitionsByBytes;
 use crate::state::aqe::adapter::BallistaAdapter;
 use crate::state::aqe::adaptive_rules::AdaptiveRules;
 use crate::state::aqe::execution_plan::{
@@ -836,6 +837,12 @@ impl AdaptivePlanner {
         // );
         //
         physical_optimizers.extend(Self::datafusion_optimizers());
+
+        // Size file scans by their input bytes. Runs after DataFusion's chain,
+        // whose file-scan repartitioning would otherwise split each scan back
+        // to `target_partitions` on every replan. The groups depend only on
+        // the scan's files, so each replan regroups a scan the same way.
+        physical_optimizers.push(Arc::new(SizeScanPartitionsByBytes::new()));
 
         // Rewrite bounded RANGE-frame windows into a range-shuffle so BWAG's
         // single-partition constraint is not a serial bottleneck. Runs AFTER

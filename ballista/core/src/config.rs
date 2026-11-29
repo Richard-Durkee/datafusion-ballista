@@ -182,6 +182,21 @@ pub const BALLISTA_SEMI_JOIN_REDUCTION: &str = "ballista.optimizer.semi_join_red
 pub const BALLISTA_BALANCE_SCAN_FILE_GROUPS: &str =
     "ballista.optimizer.balance_scan_file_groups";
 
+/// Configuration key for the number of scan input bytes each leaf-stage
+/// partition should read. When non-zero, the scheduler regroups a file scan's
+/// files (splitting them by byte range where the format allows) into about
+/// `total bytes / this` partitions, so a leaf stage runs that many tasks
+/// instead of `datafusion.execution.target_partitions`. `0` (the default)
+/// keeps the file groups DataFusion built.
+pub const BALLISTA_SCAN_BYTES_PER_PARTITION: &str =
+    "ballista.planner.scan_bytes_per_partition";
+/// Configuration key for the fewest partitions a scan sized by
+/// `ballista.planner.scan_bytes_per_partition` is given.
+pub const BALLISTA_SCAN_MIN_PARTITIONS: &str = "ballista.planner.scan_min_partitions";
+/// Configuration key for the most partitions a scan sized by
+/// `ballista.planner.scan_bytes_per_partition` is given. `0` means no limit.
+pub const BALLISTA_SCAN_MAX_PARTITIONS: &str = "ballista.planner.scan_max_partitions";
+
 /// Enable cross-stage hash-join runtime filters (AQE only).
 pub const BALLISTA_RUNTIME_FILTER_ENABLED: &str =
     "ballista.planner.runtime_filter.enabled";
@@ -497,6 +512,27 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                          false to keep the file groups as DataFusion built them.".to_string(),
                          DataType::Boolean,
                          Some("true".to_string())),
+        ConfigEntry::new(BALLISTA_SCAN_BYTES_PER_PARTITION.to_string(),
+                         "Input bytes each partition of a file scan should read. When set, the \
+                         scheduler regroups each unordered file scan into about total bytes \
+                         divided by this many partitions, merging small files and splitting \
+                         large ones by byte range where the file format allows. The scan's \
+                         stage then runs that many tasks instead of \
+                         datafusion.execution.target_partitions. Shuffle partition counts \
+                         above the scan are unchanged. 0 disables it.".to_string(),
+                         DataType::UInt64,
+                         Some("0".to_string())),
+        ConfigEntry::new(BALLISTA_SCAN_MIN_PARTITIONS.to_string(),
+                         "The fewest partitions a scan sized by \
+                         ballista.planner.scan_bytes_per_partition is given.".to_string(),
+                         DataType::UInt64,
+                         Some("1".to_string())),
+        ConfigEntry::new(BALLISTA_SCAN_MAX_PARTITIONS.to_string(),
+                         "The most partitions a scan sized by \
+                         ballista.planner.scan_bytes_per_partition is given. 0 means no \
+                         limit.".to_string(),
+                         DataType::UInt64,
+                         Some("1024".to_string())),
         ConfigEntry::new(BALLISTA_CLIENT_PULL.to_string(),
                          "Should client employ pull or push job tracking. In pull mode client will make a request to server in the loop, until job finishes. Pull mode is kept for legacy clients.".to_string(),
                          DataType::Boolean,
@@ -1130,6 +1166,22 @@ impl BallistaConfig {
     /// surviving files are spread evenly over the scan's file groups.
     pub fn balance_scan_file_groups_enabled(&self) -> bool {
         self.get_bool_setting(BALLISTA_BALANCE_SCAN_FILE_GROUPS)
+    }
+
+    /// Input bytes each file scan partition should read, or `0` when scans
+    /// keep the file groups DataFusion built.
+    pub fn scan_bytes_per_partition(&self) -> usize {
+        self.get_usize_setting(BALLISTA_SCAN_BYTES_PER_PARTITION)
+    }
+
+    /// The fewest partitions a scan sized by bytes is given.
+    pub fn scan_min_partitions(&self) -> usize {
+        self.get_usize_setting(BALLISTA_SCAN_MIN_PARTITIONS)
+    }
+
+    /// The most partitions a scan sized by bytes is given, `0` for no limit.
+    pub fn scan_max_partitions(&self) -> usize {
+        self.get_usize_setting(BALLISTA_SCAN_MAX_PARTITIONS)
     }
 
     /// Whether distributed runtime filtering is enabled.

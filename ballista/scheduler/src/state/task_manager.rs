@@ -19,6 +19,7 @@ use crate::cache::CACHE_DATA_LOST;
 use crate::cluster::{BoundTask, ExecutorSlot, JobState, JobStateEventStream};
 use crate::config::SchedulerConfig;
 use crate::physical_optimizer::file_group_balance::BalanceAndPruneFileGroups;
+use crate::physical_optimizer::scan_partition_sizing::SizeScanPartitionsByBytes;
 use crate::planner::DefaultDistributedPlanner;
 use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
 use crate::state::aqe::AdaptiveExecutionGraph;
@@ -336,6 +337,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     create_pipelined_physical_plan(&ctx.state(), logical_plan).await?;
                 let physical_plan = BalanceAndPruneFileGroups::new()
                     .optimize(physical_plan, session_config.options())?;
+                let physical_plan = SizeScanPartitionsByBytes::new()
+                    .optimize(physical_plan, session_config.options())?;
                 let physical_plan =
                     handle_explain_plan(job_id, &ctx, logical_plan, physical_plan)
                         .await?;
@@ -389,6 +392,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     let physical_plan =
                         ctx.state().create_physical_plan(logical_plan).await?;
                     let physical_plan = BalanceAndPruneFileGroups::new()
+                        .optimize(physical_plan, session_config.options())?;
+                    let physical_plan = SizeScanPartitionsByBytes::new()
                         .optimize(physical_plan, session_config.options())?;
                     let physical_plan =
                         handle_explain_plan(job_id, &ctx, logical_plan, physical_plan)
