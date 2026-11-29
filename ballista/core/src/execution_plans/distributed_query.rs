@@ -563,6 +563,36 @@ async fn cancel_job(scheduler: &mut SchedulerClient, job_id: &str) {
     }
 }
 
+/// Cancels a staged job when the client stops waiting for it before the job
+/// ends: its result stream is dropped, or waiting fails. Disarmed once the
+/// job succeeds, fails, or hands its results to a pipelined stream, which
+/// cancels the job on its own drop.
+struct CancelJobOnDrop {
+    scheduler: SchedulerClient,
+    /// The job to cancel, unset until it is known.
+    job_id: Option<JobId>,
+}
+
+impl CancelJobOnDrop {
+    fn disarm(mut self) {
+        self.job_id = None;
+    }
+}
+
+impl Drop for CancelJobOnDrop {
+    fn drop(&mut self) {
+        if let Some(job_id) = self.job_id.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let mut scheduler = self.scheduler.clone();
+            runtime.spawn(async move {
+                info!("Client stopped waiting for job {job_id}; cancelling it");
+                cancel_job(&mut scheduler, job_id.as_str()).await;
+            });
+        }
+    }
+}
+
 /// How the client reaches the final stage of a pipelined job.
 #[derive(Clone)]
 struct PipelinedFetch {
@@ -926,9 +956,16 @@ async fn execute_query_pull(
 
     let job_id: JobId = query_result.job_id.into();
     *job_id_handle.lock() = Some(job_id.clone());
+    let cancel_on_drop = CancelJobOnDrop {
+        scheduler: scheduler.clone(),
+        job_id: Some(job_id.clone()),
+    };
     let mut prev_status: Option<job_status::Status> = None;
 
-    loop {
+    // Set when a running pipelined job's results can't be opened, so the
+    // guard still cancels the job nobody will read.
+    let mut handoff_failed = false;
+    let result = loop {
         let GetJobStatusResult {
             status,
             flight_proxy,
@@ -978,7 +1015,7 @@ async fn execute_query_pull(
                 let failure = running
                     .then(|| watch_pulled_status(scheduler.clone(), job_id.clone()));
                 let scheduler = running.then(|| scheduler.clone());
-                break pipelined_results(
+                let results = pipelined_results(
                     job_id,
                     pipelined_output_locations,
                     PipelinedFetch {
@@ -994,6 +1031,8 @@ async fn execute_query_pull(
                     failure,
                     scheduler,
                 );
+                handoff_failed = running && results.is_err();
+                break results;
             }
             Some(job_status::Status::Running(_)) => {
                 if has_status_change {
@@ -1064,7 +1103,11 @@ async fn execute_query_pull(
                 break Ok(futures::stream::iter(streams).flatten().boxed());
             }
         };
+    };
+    if !handoff_failed {
+        cancel_on_drop.disarm();
     }
+    result
 }
 /// After job is scheduled client waits
 /// for job updates, which are streamed back
@@ -1138,9 +1181,16 @@ async fn execute_query_push(
         return Err(e);
     }
 
+    let mut cancel_on_drop = CancelJobOnDrop {
+        scheduler: scheduler.clone(),
+        job_id: None,
+    };
     let mut prev_status: Option<job_status::Status> = None;
 
-    loop {
+    // Set when a running pipelined job's results can't be opened, so the
+    // guard still cancels the job nobody will read.
+    let mut handoff_failed = false;
+    let result = loop {
         let item = query_status_stream
             .next()
             .await
@@ -1163,6 +1213,7 @@ async fn execute_query_push(
             if shared_job_id.is_none() {
                 *shared_job_id = Some(job_id.clone());
             }
+            cancel_on_drop.job_id.get_or_insert_with(|| job_id.clone());
         }
         let status = status.and_then(|s| s.status);
         let has_status_change = prev_status != status;
@@ -1199,7 +1250,7 @@ async fn execute_query_push(
                 );
                 let failure = running.then(|| watch_pushed_status(query_status_stream));
                 let scheduler = running.then(|| scheduler.clone());
-                break pipelined_results(
+                let results = pipelined_results(
                     job_id,
                     pipelined_output_locations,
                     PipelinedFetch {
@@ -1215,6 +1266,8 @@ async fn execute_query_push(
                     failure,
                     scheduler,
                 );
+                handoff_failed = running && results.is_err();
+                break results;
             }
             Some(job_status::Status::Running(_)) => {
                 if has_status_change {
@@ -1284,7 +1337,11 @@ async fn execute_query_push(
                 break Ok(futures::stream::iter(streams).flatten().boxed());
             }
         };
+    };
+    if !handoff_failed {
+        cancel_on_drop.disarm();
     }
+    result
 }
 
 fn get_client_host_port(
@@ -1400,11 +1457,12 @@ mod test {
         CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
         CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
         ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorStoppedParams,
-        ExecutorStoppedResult, GetJobMetricsParams, GetJobMetricsResult,
+        ExecutorStoppedResult, FailedJob, GetJobMetricsParams, GetJobMetricsResult,
         GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
         JobStatus, PollWorkParams, PollWorkResult, RegisterExecutorParams,
-        RegisterExecutorResult, RemoveSessionParams, RemoveSessionResult,
-        UpdateTaskStatusParams, UpdateTaskStatusResult, execute_query_result,
+        RegisterExecutorResult, RemoveSessionParams, RemoveSessionResult, RunningJob,
+        SuccessfulJob, UpdateTaskStatusParams, UpdateTaskStatusResult,
+        execute_query_result, job_status,
     };
     use crate::utils::GrpcClientConfig;
     use crate::{BALLISTA_VERSION, JobId};
@@ -1459,15 +1517,35 @@ mod test {
         assert!(check_scheduler_version("55.0.0", &MetadataMap::new()).is_err());
     }
 
-    /// A scheduler that accepts every job without checking the client's
-    /// version, reports version 1.0.0, and records the jobs it is asked to
-    /// cancel.
-    #[derive(Clone, Default)]
-    struct IncompatibleScheduler {
+    /// A scheduler that accepts every job, reports `reported_version`, and
+    /// records the jobs it is asked to cancel. Every status it serves for the
+    /// job is `status`, and its pushed statuses never end.
+    #[derive(Clone)]
+    struct FakeScheduler {
+        reported_version: &'static str,
+        status: Option<job_status::Status>,
         cancelled: Arc<Mutex<Vec<String>>>,
     }
 
-    impl IncompatibleScheduler {
+    impl FakeScheduler {
+        /// A scheduler older than 55.0.0, which does not check the client's
+        /// version, so the client has to cancel the job it accepted.
+        fn incompatible() -> Self {
+            Self {
+                reported_version: "1.0.0",
+                status: None,
+                cancelled: Default::default(),
+            }
+        }
+
+        fn compatible(status: job_status::Status) -> Self {
+            Self {
+                reported_version: BALLISTA_VERSION,
+                status: Some(status),
+                cancelled: Default::default(),
+            }
+        }
+
         /// Serves the scheduler on a local port and returns its URL.
         async fn start(&self) -> String {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1483,14 +1561,14 @@ mod test {
         fn cancelled(&self) -> Vec<String> {
             self.cancelled.lock().clone()
         }
-    }
 
-    fn reporting_version_1<T>(message: T) -> Response<T> {
-        let mut response = Response::new(message);
-        response
-            .metadata_mut()
-            .insert("ballista-version", "1.0.0".parse().unwrap());
-        response
+        fn with_version<T>(&self, message: T) -> Response<T> {
+            let mut response = Response::new(message);
+            response
+                .metadata_mut()
+                .insert("ballista-version", self.reported_version.parse().unwrap());
+            response
+        }
     }
 
     type GrpcResult<T> = std::result::Result<Response<T>, Status>;
@@ -1500,7 +1578,7 @@ mod test {
     }
 
     #[tonic::async_trait]
-    impl SchedulerGrpc for IncompatibleScheduler {
+    impl SchedulerGrpc for FakeScheduler {
         type ExecuteQueryPushStream = Pin<
             Box<
                 dyn Stream<Item = std::result::Result<GetJobStatusResult, Status>> + Send,
@@ -1512,7 +1590,7 @@ mod test {
             request: Request<ExecuteQueryParams>,
         ) -> GrpcResult<ExecuteQueryResult> {
             let session_id = request.into_inner().session_id;
-            Ok(reporting_version_1(ExecuteQueryResult {
+            Ok(self.with_version(ExecuteQueryResult {
                 operation_id: String::new(),
                 result: Some(execute_query_result::Result::Success(
                     ExecuteQuerySuccessResult {
@@ -1530,13 +1608,15 @@ mod test {
             let first_status = GetJobStatusResult {
                 status: Some(JobStatus {
                     job_id: "push-job".to_owned(),
+                    status: self.status.clone(),
                     ..Default::default()
                 }),
                 flight_proxy: None,
             };
-            Ok(reporting_version_1(Box::pin(futures::stream::iter([Ok(
-                first_status,
-            )]))))
+            Ok(self.with_version(Box::pin(
+                futures::stream::iter([Ok(first_status)])
+                    .chain(futures::stream::pending()),
+            )))
         }
 
         async fn cancel_job(
@@ -1591,9 +1671,19 @@ mod test {
 
         async fn get_job_status(
             &self,
-            _: Request<GetJobStatusParams>,
+            request: Request<GetJobStatusParams>,
         ) -> GrpcResult<GetJobStatusResult> {
-            not_called()
+            let Some(status) = self.status.clone() else {
+                return not_called();
+            };
+            Ok(Response::new(GetJobStatusResult {
+                status: Some(JobStatus {
+                    job_id: request.into_inner().job_id,
+                    status: Some(status),
+                    ..Default::default()
+                }),
+                flight_proxy: None,
+            }))
         }
 
         async fn get_job_metrics(
@@ -1627,7 +1717,7 @@ mod test {
 
     #[tokio::test]
     async fn pull_cancels_job_accepted_by_incompatible_scheduler() {
-        let scheduler = IncompatibleScheduler::default();
+        let scheduler = FakeScheduler::incompatible();
         let url = scheduler.start().await;
         let config = BallistaConfig::default();
 
@@ -1656,7 +1746,7 @@ mod test {
 
     #[tokio::test]
     async fn push_cancels_job_accepted_by_incompatible_scheduler() {
-        let scheduler = IncompatibleScheduler::default();
+        let scheduler = FakeScheduler::incompatible();
         let url = scheduler.start().await;
         let config = BallistaConfig::default();
 
@@ -1686,6 +1776,114 @@ mod test {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(scheduler.cancelled(), ["push-job"]);
+    }
+
+    /// The result stream of a staged job, waiting for the job through the
+    /// pull or push client as `DistributedQueryExec::execute` does.
+    fn staged_results(
+        pull: bool,
+        url: String,
+        job_id: Arc<Mutex<Option<JobId>>>,
+    ) -> BoxStream<
+        'static,
+        datafusion::error::Result<datafusion::arrow::record_batch::RecordBatch>,
+    > {
+        let config = BallistaConfig::default();
+        let metrics = Arc::new(ExecutionPlanMetricsSet::new());
+        if pull {
+            futures::stream::once(execute_query_pull(
+                url,
+                "session".to_owned(),
+                job_submission(),
+                config.grpc_client_max_message_size(),
+                GrpcClientConfig::from(&config),
+                metrics,
+                job_id,
+                0,
+                Default::default(),
+                None,
+                false,
+                config.pipelined_registration_timeout(),
+            ))
+            .try_flatten()
+            .boxed()
+        } else {
+            futures::stream::once(execute_query_push(
+                url,
+                job_submission(),
+                config.grpc_client_max_message_size(),
+                GrpcClientConfig::from(&config),
+                metrics,
+                job_id,
+                0,
+                Default::default(),
+                None,
+                false,
+                config.pipelined_registration_timeout(),
+            ))
+            .try_flatten()
+            .boxed()
+        }
+    }
+
+    /// A client that drops the result stream of a staged job while the job
+    /// runs gets no results from it, so the job is cancelled.
+    #[tokio::test]
+    async fn dropping_staged_results_cancels_the_running_job() {
+        for (pull, job_id) in [(true, "pull-job"), (false, "push-job")] {
+            let scheduler = FakeScheduler::compatible(job_status::Status::Running(
+                RunningJob::default(),
+            ));
+            let job_id_handle = Arc::new(Mutex::new(None));
+            let mut results =
+                staged_results(pull, scheduler.start().await, job_id_handle.clone());
+
+            // The client records the job id in the same step that arms its
+            // cancel, so drive it until the id is known.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while job_id_handle.lock().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the client never learned the job id"
+                );
+                let waited =
+                    tokio::time::timeout(Duration::from_millis(10), results.next()).await;
+                assert!(waited.is_err(), "the job should still be running");
+            }
+            drop(results);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while scheduler.cancelled().is_empty() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(scheduler.cancelled(), [job_id]);
+        }
+    }
+
+    /// A staged job that succeeded or failed has nothing left to cancel.
+    #[tokio::test]
+    async fn dropping_staged_results_of_an_ended_job_does_not_cancel_it() {
+        for pull in [true, false] {
+            let failed = FakeScheduler::compatible(job_status::Status::Failed(
+                FailedJob::default(),
+            ));
+            let mut results =
+                staged_results(pull, failed.start().await, Default::default());
+            assert!(results.next().await.unwrap().is_err());
+            drop(results);
+
+            let succeeded = FakeScheduler::compatible(job_status::Status::Successful(
+                SuccessfulJob::default(),
+            ));
+            let mut results =
+                staged_results(pull, succeeded.start().await, Default::default());
+            assert!(results.next().await.is_none());
+            drop(results);
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(failed.cancelled().is_empty());
+            assert!(succeeded.cancelled().is_empty());
+        }
     }
 
     /// A fetch that fails with `message`, then never yields again.
@@ -1801,7 +1999,7 @@ mod test {
     /// reading it to the end does not.
     #[tokio::test]
     async fn dropping_pipelined_results_early_cancels_the_job() {
-        let scheduler = IncompatibleScheduler::default();
+        let scheduler = FakeScheduler::incompatible();
         let url = scheduler.start().await;
 
         let finished = PipelinedResults::new(
