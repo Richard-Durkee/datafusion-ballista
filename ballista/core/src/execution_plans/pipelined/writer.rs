@@ -26,6 +26,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
     self, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -40,7 +41,7 @@ use futures::StreamExt;
 use log::debug;
 use tokio::task::JoinSet;
 
-use super::registry::{PartitionSink, PipelinedRegistry, ProducerOutputs};
+use super::registry::{OutputLimits, PartitionSink, PipelinedRegistry, ProducerOutputs};
 use crate::JobId;
 use crate::execution_plans::ShuffleWriter;
 use crate::execution_plans::shuffle_writer::walk_child_partition_mapping;
@@ -214,28 +215,41 @@ impl PipelinedShuffleWriterExec {
             .output_partitioning()
             .partition_count();
 
+        let key = TaskKey {
+            job_id: self.job_id.clone(),
+            stage_id: self.stage_id,
+            task_id: self.task_id,
+        };
+        // Everything the outputs hold, queued, coalescing or kept for
+        // broadcast, is charged to the task's pool under this consumer.
+        let reservation =
+            MemoryConsumer::new(format!("PipelinedShuffleWriterExec[{key}]"))
+                .register(context.memory_pool());
+
         let routing = self.routing();
         let output_ids = routing.output_partition_ids();
         let (producer, sinks) = ProducerOutputs::new(
             schema.clone(),
             output_ids.iter().copied(),
             self.broadcast,
-            capacity,
+            OutputLimits {
+                capacity,
+                budget_bytes: ballista_config.pipelined_queue_budget_bytes(),
+                claim_timeout: ballista_config.pipelined_registration_timeout(),
+            },
             compression,
-            ballista_config.pipelined_registration_timeout(),
+            reservation.new_empty(),
         );
-        let key = TaskKey {
-            job_id: self.job_id.clone(),
-            stage_id: self.stage_id,
-            task_id: self.task_id,
-        };
         registry.register(key.clone(), producer.clone())?;
         debug!(
             "pipelined producer {key} serving partitions {output_ids:?} from {num_inputs} inputs"
         );
 
-        let coalesce =
-            matches!(routing, Routing::Hash(_)).then_some((schema, batch_size));
+        let coalesce = matches!(routing, Routing::Hash(_)).then_some((
+            schema,
+            batch_size,
+            &reservation,
+        ));
         let outputs = Arc::new(Outputs::new(output_ids, sinks, coalesce));
 
         let result = match self
@@ -348,18 +362,22 @@ struct Outputs {
 
 impl Outputs {
     /// Pairs `ids` with their `sinks`, given in the same order. `coalesce`
-    /// gives the schema and batch size when the outputs are hashed into.
+    /// gives the schema, the batch size and the reservation the coalescers
+    /// are charged to when the outputs are hashed into.
     fn new(
         ids: Vec<usize>,
         sinks: Vec<PartitionSink>,
-        coalesce: Option<(SchemaRef, usize)>,
+        coalesce: Option<(SchemaRef, usize, &MemoryReservation)>,
     ) -> Self {
         let slots = ids
             .into_iter()
             .zip(sinks)
             .map(|(id, sink)| {
-                let coalescer = coalesce.as_ref().map(|(schema, batch_size)| {
-                    Mutex::new(BatchCoalescer::new(schema.clone(), *batch_size))
+                let coalescer = coalesce.as_ref().map(|(schema, batch_size, memory)| {
+                    Mutex::new(Coalescer {
+                        coalescer: BatchCoalescer::new(schema.clone(), *batch_size),
+                        reservation: memory.new_empty(),
+                    })
                 });
                 Output::new(id, sink, coalescer)
             })
@@ -401,7 +419,7 @@ struct Output {
     /// Hash routing only: the rows routed here, coalesced back up to the
     /// batch size before they are sent. Passthrough sends input batches as
     /// they are.
-    coalescer: Option<Mutex<BatchCoalescer>>,
+    coalescer: Option<Mutex<Coalescer>>,
     /// Cleared once the consumer has gone away.
     open: AtomicBool,
     rows: AtomicU64,
@@ -410,11 +428,7 @@ struct Output {
 }
 
 impl Output {
-    fn new(
-        id: usize,
-        sink: PartitionSink,
-        coalescer: Option<Mutex<BatchCoalescer>>,
-    ) -> Self {
+    fn new(id: usize, sink: PartitionSink, coalescer: Option<Mutex<Coalescer>>) -> Self {
         Self {
             id,
             sink,
@@ -441,8 +455,8 @@ impl Output {
             Some(coalescer) => {
                 let ready = {
                     let mut coalescer = coalescer.lock().unwrap();
-                    coalescer.push_batch(batch)?;
-                    drain(&mut coalescer)
+                    coalescer.coalescer.push_batch(batch)?;
+                    coalescer.drain()
                 };
                 for batch in ready {
                     self.send(batch).await?;
@@ -459,8 +473,8 @@ impl Output {
         if let Some(coalescer) = &self.coalescer {
             let ready = {
                 let mut coalescer = coalescer.lock().unwrap();
-                coalescer.finish_buffered_batch()?;
-                drain(&mut coalescer)
+                coalescer.coalescer.finish_buffered_batch()?;
+                coalescer.drain()
             };
             for batch in ready {
                 self.send(batch).await?;
@@ -488,12 +502,26 @@ impl Output {
     }
 }
 
-fn drain(coalescer: &mut BatchCoalescer) -> Vec<RecordBatch> {
-    let mut ready = vec![];
-    while let Some(batch) = coalescer.next_completed_batch() {
-        ready.push(batch);
+/// The rows an output of a hash writer has buffered but not yet sent,
+/// charged to the task's memory pool.
+struct Coalescer {
+    coalescer: BatchCoalescer,
+    /// The memory the coalescer holds, measured after each drain.
+    reservation: MemoryReservation,
+}
+
+impl Coalescer {
+    /// Takes the completed batches, and charges for what the coalescer still
+    /// holds, past the pool's limit if need be: the rows are already
+    /// buffered, and the coalescer can neither wait nor spill.
+    fn drain(&mut self) -> Vec<RecordBatch> {
+        let mut ready = vec![];
+        while let Some(batch) = self.coalescer.next_completed_batch() {
+            ready.push(batch);
+        }
+        self.reservation.resize(self.coalescer.size());
+        ready
     }
-    ready
 }
 
 async fn drive_hashed(

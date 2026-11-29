@@ -37,9 +37,31 @@
 //! A producer stays registered until the executor removes its stage or job,
 //! which the scheduler asks for as each finishes. Queue partitions are small
 //! once claimed; broadcast partitions keep their batches until then.
+//!
+//! # Memory
+//!
+//! Every batch an output holds is charged to the producer task's memory
+//! pool, by the bytes of its own slice of each column (see
+//! [`batch_memory_size`]). A queued batch is charged when it is queued and
+//! released when a consumer takes it, or when the queue is dropped unread.
+//!
+//! The charge never fails a query. Exchange memory cannot be spilled, and a
+//! pool that refuses it may only be full of a sort or aggregate that would
+//! spill to make room, so failing there would fail queries that otherwise
+//! pass. Instead the queues of one producer share a byte budget, which is
+//! the real backpressure: a send to an output that already holds data waits
+//! while the producer's queues hold more than the budget, or while the pool
+//! has no room, until its consumer reads. A send to an empty output never
+//! waits, so a consumer that keeps up is never starved by another
+//! partition's unread data; if the pool refuses that batch, it is charged
+//! anyway, as an overcommit the pool's spilling consumers then make room for.
+//! A broadcast output never waits either: it must keep every batch for
+//! consumers that have not started, so it grows its charge with each batch,
+//! overcommitting if it must, and releases it only when the buffer is
+//! dropped.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -47,10 +69,11 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::Stream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::JobId;
 use crate::serde::scheduler::TaskKey;
@@ -67,7 +90,9 @@ const CLOSED_JOB_MEMORY: usize = 1024;
 /// A message on a single-consumer output queue.
 #[derive(Debug)]
 pub(crate) enum Message {
-    Batch(RecordBatch),
+    /// A batch, with the memory it is charged for while it waits in the
+    /// queue.
+    Batch(RecordBatch, QueueCharge),
     /// The partition is complete. A queue that closes without this marker
     /// belongs to a producer that failed or was cancelled.
     End,
@@ -119,15 +144,22 @@ impl PartitionSink {
     ///
     /// Fails if the queue is full and no consumer has opened it within the
     /// claim timeout.
+    ///
+    /// The batch is charged to the producer's memory pool while it is held.
+    /// A queue send also waits while the producer's queues are over their
+    /// byte budget or the pool is full, unless this queue is empty.
     pub(crate) async fn send(&self, batch: RecordBatch) -> Result<bool> {
         match self {
-            PartitionSink::Queue(queue) => match queue.reserve().await? {
-                Some(permit) => {
-                    permit.send(Message::Batch(batch));
-                    Ok(true)
+            PartitionSink::Queue(queue) => {
+                let size = batch_memory_size(&batch);
+                match queue.reserve(size).await? {
+                    Some((permit, charge)) => {
+                        permit.send(Message::Batch(batch, charge));
+                        Ok(true)
+                    }
+                    None => Ok(false),
                 }
-                None => Ok(false),
-            },
+            }
             PartitionSink::Replay(sink) => {
                 sink.buffer.push(batch);
                 Ok(true)
@@ -140,7 +172,8 @@ impl PartitionSink {
         match self {
             PartitionSink::Queue(queue) => {
                 // A consumer that has gone away needs no end marker.
-                if let Some(permit) = queue.reserve().await? {
+                // The marker holds no memory, so it waits only for a slot.
+                if let Some((permit, _)) = queue.reserve(0).await? {
                     permit.send(Message::End);
                 }
             }
@@ -158,20 +191,26 @@ pub(crate) struct QueueSink {
     claim_timeout: Duration,
     /// When the producer stops waiting on a full queue nobody has claimed.
     claim_deadline: tokio::time::Instant,
+    /// The memory of the producer's queues, shared by all of them.
+    memory: Arc<QueueMemory>,
+    /// Bytes of batches waiting in this queue.
+    queued: Arc<AtomicUsize>,
 }
 
+/// A slot in a queue, with the charge for the batch it will carry.
+type Reserved<'a> = (mpsc::Permit<'a, Message>, QueueCharge);
+
 impl QueueSink {
-    /// Waits for room in the queue, returning `None` once the consumer has
-    /// gone away.
+    /// Waits for room in the queue and for memory to hold `size` bytes. Returns `None` once the consumer has gone away.
     ///
     /// Until a consumer claims the queue the wait is bounded, because a
     /// consumer that never comes would otherwise leave the producer, and the
     /// vcores its job holds, waiting forever. Waiting on a reservation rather
     /// than a send means a timeout loses no batch.
-    async fn reserve(&self) -> Result<Option<mpsc::Permit<'_, Message>>> {
+    async fn reserve(&self, size: usize) -> Result<Option<Reserved<'_>>> {
         if !self.claimed.load(Ordering::Acquire) {
-            match tokio::time::timeout_at(self.claim_deadline, self.tx.reserve()).await {
-                Ok(permit) => return Ok(permit.ok()),
+            match tokio::time::timeout_at(self.claim_deadline, self.acquire(size)).await {
+                Ok(reserved) => return reserved,
                 // Claimed just as the deadline passed: wait for the consumer.
                 Err(_) if self.claimed.load(Ordering::Acquire) => {}
                 Err(_) => {
@@ -182,35 +221,161 @@ impl QueueSink {
                 }
             }
         }
-        Ok(self.tx.reserve().await.ok())
+        self.acquire(size).await
     }
+
+    /// A slot in the queue first, then the memory, so a producer waiting on
+    /// memory already holds its place and a full queue holds no charge.
+    async fn acquire(&self, size: usize) -> Result<Option<Reserved<'_>>> {
+        let Ok(permit) = self.tx.reserve().await else {
+            return Ok(None);
+        };
+        Ok(self.charge(size).await?.map(|charge| (permit, charge)))
+    }
+
+    /// Charges `size` bytes for a batch about to be queued here, waiting
+    /// while the producer's queues are over budget or the pool is full.
+    ///
+    /// Nothing waits for zero bytes. Otherwise only an output that already
+    /// holds data waits: what it holds is
+    /// released when its own consumer reads, so the wait ends as long as that
+    /// consumer is reading, and it never depends on another partition's
+    /// consumer. An empty output is charged at once, overcommitting the pool
+    /// if it must: waiting would depend on memory it has no claim on, and
+    /// failing would fail a query whose pool is only full of spillable state.
+    /// Returns `None` if the consumer goes away while waiting.
+    async fn charge(&self, size: usize) -> Result<Option<QueueCharge>> {
+        let memory = &self.memory;
+        loop {
+            // Listen before looking, so a release in between is not missed.
+            let released = memory.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+
+            let own = self.queued.load(Ordering::Acquire);
+            let total = memory.queued.load(Ordering::Acquire);
+            if size == 0 || own == 0 || total.saturating_add(size) <= memory.budget {
+                let reservation = memory.reservation.new_empty();
+                let charged = match reservation.try_grow(size) {
+                    Ok(()) => true,
+                    Err(_) if own == 0 => {
+                        reservation.grow(size);
+                        true
+                    }
+                    // What this output holds is released when it is read.
+                    Err(_) => false,
+                };
+                if charged {
+                    self.queued.fetch_add(size, Ordering::AcqRel);
+                    memory.queued.fetch_add(size, Ordering::AcqRel);
+                    return Ok(Some(QueueCharge {
+                        memory: memory.clone(),
+                        output: self.queued.clone(),
+                        reservation,
+                    }));
+                }
+            }
+            tokio::select! {
+                _ = released => {}
+                _ = self.tx.closed() => return Ok(None),
+            }
+        }
+    }
+}
+
+/// The memory of one producer's queued batches.
+struct QueueMemory {
+    /// The producer's reservation. Each queued batch is charged to a
+    /// reservation split from it, so a batch releases its own bytes however
+    /// it leaves the queue.
+    reservation: MemoryReservation,
+    /// Bytes of batches waiting in all of the producer's queues.
+    queued: AtomicUsize,
+    /// How many bytes the queues may hold before a send to a queue that is
+    /// not empty waits.
+    budget: usize,
+    /// Notified each time a queued batch is released.
+    released: Notify,
+}
+
+/// The charge for one queued batch, released when the batch leaves the
+/// queue: when a consumer takes it, or when the queue is dropped unread.
+pub(crate) struct QueueCharge {
+    memory: Arc<QueueMemory>,
+    /// The bytes queued in the batch's own output.
+    output: Arc<AtomicUsize>,
+    reservation: MemoryReservation,
+}
+
+impl std::fmt::Debug for QueueCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueueCharge")
+            .field("bytes", &self.reservation.size())
+            .finish()
+    }
+}
+
+impl Drop for QueueCharge {
+    fn drop(&mut self) {
+        // Return the bytes to the pool before waking anyone, so a producer
+        // that wakes finds the room.
+        let size = self.reservation.free();
+        self.output.fetch_sub(size, Ordering::AcqRel);
+        self.memory.queued.fetch_sub(size, Ordering::AcqRel);
+        self.memory.released.notify_waiters();
+    }
+}
+
+/// How much an output may hold, and how long a full one waits for a
+/// consumer to open it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputLimits {
+    /// The most batches a queue holds.
+    pub capacity: usize,
+    /// The bytes a producer's queues hold together before a send to one that
+    /// is not empty waits. See the [module documentation](self).
+    pub budget_bytes: usize,
+    /// How long a producer waits on a full queue that no consumer has opened.
+    pub claim_timeout: Duration,
 }
 
 impl ProducerOutputs {
     /// Creates the outputs for `partitions`, returning them together with one
     /// sink per partition, in the same order, for the producer to write into.
     ///
-    /// Queues hold at most `capacity` batches, so a producer waits for a slow
-    /// consumer rather than growing memory. Broadcast outputs are retained in
-    /// full instead, because every consumer task reads all of them; their
-    /// size is bounded by the planner's broadcast threshold.
+    /// Queues hold at most `limits.capacity` batches and, together, about
+    /// `limits.budget_bytes`, so a producer waits for a slow consumer rather
+    /// than growing memory. Broadcast outputs are retained in full instead,
+    /// because every consumer task reads all of them. Every batch held is
+    /// charged to `reservation`'s pool; see the [module documentation](self).
     ///
     /// A producer waits on a full queue that no consumer has opened only
-    /// until `claim_timeout` from now; then its send fails.
+    /// until `limits.claim_timeout` from now; then its send fails.
     pub(crate) fn new(
         schema: SchemaRef,
         partitions: impl IntoIterator<Item = usize>,
         broadcast: bool,
-        capacity: usize,
+        limits: OutputLimits,
         compression: Option<CompressionType>,
-        claim_timeout: Duration,
+        reservation: MemoryReservation,
     ) -> (Arc<Self>, Vec<PartitionSink>) {
+        let OutputLimits {
+            capacity,
+            budget_bytes,
+            claim_timeout,
+        } = limits;
         let claim_deadline = tokio::time::Instant::now() + claim_timeout;
+        let memory = Arc::new(QueueMemory {
+            reservation: reservation.new_empty(),
+            queued: AtomicUsize::new(0),
+            budget: budget_bytes,
+            released: Notify::new(),
+        });
         let mut outputs = HashMap::new();
         let mut sinks = Vec::new();
         for partition in partitions {
             if broadcast {
-                let buffer = Arc::new(ReplayBuffer::default());
+                let buffer = Arc::new(ReplayBuffer::new(reservation.new_empty()));
                 outputs.insert(partition, PartitionOutput::Replay(buffer.clone()));
                 sinks.push(PartitionSink::Replay(ReplaySink { buffer }));
             } else {
@@ -229,6 +394,8 @@ impl ProducerOutputs {
                     claimed,
                     claim_timeout,
                     claim_deadline,
+                    memory: memory.clone(),
+                    queued: Arc::new(AtomicUsize::new(0)),
                 }));
             }
         }
@@ -555,25 +722,42 @@ fn queue_stream(
     futures::stream::unfold(Some((rx, outputs, key)), move |state| async move {
         let (mut rx, outputs, key) = state?;
         match rx.recv().await {
-            Some(Message::Batch(batch)) => Some((Ok(batch), Some((rx, outputs, key)))),
+            // Dropping the charge releases the batch's memory: from here it
+            // belongs to the consumer.
+            Some(Message::Batch(batch, _charge)) => {
+                Some((Ok(batch), Some((rx, outputs, key))))
+            }
             Some(Message::End) => None,
             None => Some((Err(outputs.stopped_early(&key, partition)), None)),
         }
     })
 }
 
+/// The memory `batch` is charged for: the bytes of its own slice of each
+/// column. A zero-copy slice shares its parent's buffers, so charging whole
+/// buffers would charge each slice of a large batch for all of it, as when a
+/// final aggregate emits one batch in `batch_size` slices. Falls back to the
+/// whole buffers for a column whose slice size cannot be computed.
+pub(crate) fn batch_memory_size(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
+        .sum()
+}
+
 /// A broadcast output partition: every batch the producer wrote, kept for
 /// consumers that read it from the start.
 pub(crate) struct ReplayBuffer {
     state: watch::Sender<ReplayState>,
-}
-
-impl Default for ReplayBuffer {
-    fn default() -> Self {
-        Self {
-            state: watch::Sender::new(ReplayState::default()),
-        }
-    }
+    /// The memory of every batch in `state`. It only grows, and is released
+    /// when the buffer is dropped.
+    reservation: MemoryReservation,
 }
 
 #[derive(Default)]
@@ -592,7 +776,20 @@ enum ReplayEnd {
 }
 
 impl ReplayBuffer {
+    fn new(reservation: MemoryReservation) -> Self {
+        Self {
+            state: watch::Sender::new(ReplayState::default()),
+            reservation,
+        }
+    }
+
+    /// Keeps `batch` for every consumer, charging it to the pool even past
+    /// the pool's limit. A broadcast output can neither wait for memory, as
+    /// its batches are released only when the output is dropped, nor give
+    /// any back, so it overcommits and leaves the pool's spilling consumers
+    /// to make room.
     fn push(&self, batch: RecordBatch) {
+        self.reservation.grow(batch_memory_size(&batch));
         self.state.send_modify(|state| state.batches.push(batch));
     }
 
@@ -664,6 +861,9 @@ mod tests {
     use super::*;
     use crate::execution_plans::test_util::{int32_batch, int32_schema};
     use datafusion::arrow::array::Int32Array;
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+    };
     use futures::TryStreamExt;
 
     fn job() -> JobId {
@@ -694,19 +894,50 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(5);
 
+    fn unbounded_pool() -> Arc<dyn MemoryPool> {
+        Arc::new(UnboundedMemoryPool::default())
+    }
+
+    fn limits(
+        capacity: usize,
+        budget_bytes: usize,
+        claim_timeout: Duration,
+    ) -> OutputLimits {
+        OutputLimits {
+            capacity,
+            budget_bytes,
+            claim_timeout,
+        }
+    }
+
+    /// The outputs of a producer serving `partitions`, charged to `pool`.
+    fn producer_outputs(
+        partitions: impl IntoIterator<Item = usize>,
+        broadcast: bool,
+        limits: OutputLimits,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> (Arc<ProducerOutputs>, Vec<PartitionSink>) {
+        ProducerOutputs::new(
+            int32_schema(),
+            partitions,
+            broadcast,
+            limits,
+            None,
+            MemoryConsumer::new("test").register(pool),
+        )
+    }
+
     /// The outputs of a producer serving the single queue partition 0, with
     /// its sink.
     fn queue(
         capacity: usize,
         claim_timeout: Duration,
     ) -> (Arc<ProducerOutputs>, PartitionSink) {
-        let (outputs, mut sinks) = ProducerOutputs::new(
-            int32_schema(),
+        let (outputs, mut sinks) = producer_outputs(
             [0],
             false,
-            capacity,
-            None,
-            claim_timeout,
+            limits(capacity, usize::MAX, claim_timeout),
+            &unbounded_pool(),
         );
         (outputs, sinks.remove(0))
     }
@@ -715,7 +946,7 @@ mod tests {
     /// with its sink.
     fn broadcast() -> (Arc<ProducerOutputs>, PartitionSink) {
         let (outputs, mut sinks) =
-            ProducerOutputs::new(int32_schema(), [0], true, 1, None, WAIT);
+            producer_outputs([0], true, limits(1, usize::MAX, WAIT), &unbounded_pool());
         (outputs, sinks.remove(0))
     }
 
@@ -733,7 +964,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let (outputs, mut sinks) =
-            ProducerOutputs::new(int32_schema(), [3], false, 2, None, WAIT);
+            producer_outputs([3], false, limits(2, usize::MAX, WAIT), &unbounded_pool());
         registry.register(key(0), outputs).unwrap();
         let sink = sinks.remove(0);
         assert!(sink.send(int32_batch(&[1, 2])).await.unwrap());
@@ -972,5 +1203,232 @@ mod tests {
             0,
             "a timed-out consumer leaves no slot behind"
         );
+    }
+
+    fn size(values: &[i32]) -> usize {
+        batch_memory_size(&int32_batch(values))
+    }
+
+    /// Whether `send` is still waiting after a while.
+    async fn still_waiting<F: std::future::Future>(
+        send: &mut std::pin::Pin<&mut F>,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), send.as_mut())
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn queued_batches_are_charged_until_the_consumer_reads_them() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, mut sinks) =
+            producer_outputs([0], false, limits(4, usize::MAX, WAIT), &pool);
+        registry.register(key(0), outputs).unwrap();
+        let sink = sinks.remove(0);
+
+        assert!(sink.send(int32_batch(&[1])).await.unwrap());
+        assert!(sink.send(int32_batch(&[2, 3])).await.unwrap());
+        assert_eq!(pool.reserved(), size(&[1]) + size(&[2, 3]));
+
+        let mut stream = registry.open(&key(0), 0, WAIT).await.unwrap().stream;
+        stream.try_next().await.unwrap().unwrap();
+        assert_eq!(pool.reserved(), size(&[2, 3]));
+        stream.try_next().await.unwrap().unwrap();
+        assert_eq!(pool.reserved(), 0);
+        // The end marker holds nothing.
+        sink.finish().await.unwrap();
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_queue_dropped_unread_releases_its_batches() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, mut sinks) =
+            producer_outputs([0], false, limits(4, usize::MAX, WAIT), &pool);
+        registry.register(key(0), outputs).unwrap();
+        let sink = sinks.remove(0);
+        assert!(sink.send(int32_batch(&[1])).await.unwrap());
+        assert!(pool.reserved() > 0);
+
+        drop(registry.open(&key(0), 0, WAIT).await.unwrap().stream);
+        assert_eq!(pool.reserved(), 0);
+        assert!(!sink.send(int32_batch(&[2])).await.unwrap());
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_budget_holds_back_only_outputs_that_hold_data() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let registry = PipelinedRegistry::new("local");
+        // A budget of 0 keeps at most one batch per output, whatever the
+        // queue capacity.
+        let (outputs, sinks) = producer_outputs([0, 1], false, limits(8, 0, WAIT), &pool);
+        registry.register(key(0), outputs).unwrap();
+        let mut p0 = registry.open(&key(0), 0, WAIT).await.unwrap().stream;
+        let mut p1 = registry.open(&key(0), 1, WAIT).await.unwrap().stream;
+
+        assert!(sinks[0].send(int32_batch(&[1])).await.unwrap());
+        let send = sinks[0].send(int32_batch(&[2]));
+        tokio::pin!(send);
+        assert!(still_waiting(&mut send).await, "the budget is spent");
+        assert_eq!(pool.reserved(), size(&[1]));
+
+        // Output 1 is empty, so its consumer is not held up by output 0.
+        assert!(sinks[1].send(int32_batch(&[10])).await.unwrap());
+        assert_eq!(values(&[p1.try_next().await.unwrap().unwrap()]), vec![10]);
+
+        // Reading output 0 lets its waiting send through.
+        assert_eq!(values(&[p0.try_next().await.unwrap().unwrap()]), vec![1]);
+        assert!(send.await.unwrap());
+        assert_eq!(values(&[p0.try_next().await.unwrap().unwrap()]), vec![2]);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_holds_back_an_output_with_data_and_overcommits_for_an_empty_one()
+    {
+        // Room for one batch but not two.
+        let limit = size(&[1]) * 3 / 2;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, sinks) =
+            producer_outputs([0, 1], false, limits(8, usize::MAX, WAIT), &pool);
+        registry.register(key(0), outputs).unwrap();
+        let mut p0 = registry.open(&key(0), 0, WAIT).await.unwrap().stream;
+        let mut p1 = registry.open(&key(0), 1, WAIT).await.unwrap().stream;
+
+        assert!(sinks[0].send(int32_batch(&[1])).await.unwrap());
+        let send = sinks[0].send(int32_batch(&[2]));
+        tokio::pin!(send);
+        assert!(
+            still_waiting(&mut send).await,
+            "output 0 waits for its consumer"
+        );
+        assert!(pool.reserved() <= limit);
+
+        // Output 1 holds nothing that waiting would release, and the pool may
+        // only be full of state that would spill, so it is let through past
+        // the limit rather than failing the query.
+        assert!(sinks[1].send(int32_batch(&[10])).await.unwrap());
+        assert_eq!(pool.reserved(), size(&[1]) + size(&[10]));
+        assert!(pool.reserved() > limit);
+
+        assert_eq!(values(&[p0.try_next().await.unwrap().unwrap()]), vec![1]);
+        assert!(send.await.unwrap());
+        assert_eq!(values(&[p0.try_next().await.unwrap().unwrap()]), vec![2]);
+        assert_eq!(values(&[p1.try_next().await.unwrap().unwrap()]), vec![10]);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_send_waiting_on_the_budget_ends_when_its_consumer_goes_away() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, mut sinks) =
+            producer_outputs([0], false, limits(8, 0, WAIT), &pool);
+        registry.register(key(0), outputs.clone()).unwrap();
+        let sink = sinks.remove(0);
+        assert!(sink.send(int32_batch(&[1])).await.unwrap());
+        {
+            let send = sink.send(int32_batch(&[2]));
+            tokio::pin!(send);
+            assert!(still_waiting(&mut send).await);
+
+            // Closes the unclaimed queue, which still holds its batch.
+            registry.remove_job(&job());
+            assert!(!send.await.unwrap());
+        }
+        drop(outputs);
+        drop(sink);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_send_waiting_on_the_budget_of_an_unopened_queue_times_out() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, mut sinks) =
+            producer_outputs([0], false, limits(8, 0, Duration::from_millis(20)), &pool);
+        registry.register(key(0), outputs).unwrap();
+        let sink = sinks.remove(0);
+        assert!(sink.send(int32_batch(&[1])).await.unwrap());
+        let err = sink.send(int32_batch(&[2])).await.unwrap_err();
+        assert!(err.to_string().contains("no consumer opened"), "{err}");
+        assert_eq!(pool.reserved(), size(&[1]));
+    }
+
+    #[tokio::test]
+    async fn broadcast_batches_stay_charged_until_the_output_is_dropped() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, mut sinks) = producer_outputs([0], true, limits(1, 0, WAIT), &pool);
+        registry.register(key(0), outputs.clone()).unwrap();
+        let sink = sinks.remove(0);
+        // The budget does not apply: a broadcast output never waits.
+        assert!(sink.send(int32_batch(&[1])).await.unwrap());
+        assert!(sink.send(int32_batch(&[2, 3])).await.unwrap());
+        sink.finish().await.unwrap();
+        let held = size(&[1]) + size(&[2, 3]);
+        assert_eq!(pool.reserved(), held);
+
+        let stream = registry.open(&key(0), 0, WAIT).await.unwrap().stream;
+        let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(values(&batches), vec![1, 2, 3]);
+        // Later consumers still need every batch.
+        assert_eq!(pool.reserved(), held);
+
+        registry.remove_job(&job());
+        drop(sink);
+        drop(outputs);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_output_past_the_pool_limit_overcommits_instead_of_failing() {
+        let limit = size(&[1]) * 3 / 2;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let registry = PipelinedRegistry::new("local");
+        let (outputs, mut sinks) =
+            producer_outputs([0], true, limits(1, usize::MAX, WAIT), &pool);
+        registry.register(key(0), outputs).unwrap();
+        let sink = sinks.remove(0);
+        assert!(sink.send(int32_batch(&[1])).await.unwrap());
+        assert!(sink.send(int32_batch(&[2])).await.unwrap());
+        sink.finish().await.unwrap();
+        assert_eq!(pool.reserved(), size(&[1]) + size(&[2]));
+        assert!(pool.reserved() > limit);
+    }
+
+    #[test]
+    fn a_sliced_batch_is_charged_for_its_slice_not_its_parent() {
+        let parent = int32_batch(&(0..1000).collect::<Vec<_>>());
+        let slice = parent.slice(100, 10);
+        // Ten Int32 values.
+        assert_eq!(batch_memory_size(&slice), 40);
+        assert!(slice.get_array_memory_size() >= 4000);
+    }
+
+    #[tokio::test]
+    async fn queued_and_broadcast_slices_are_charged_for_their_slice() {
+        let parent = int32_batch(&(0..1000).collect::<Vec<_>>());
+        let slices: Vec<_> = (0..10).map(|i| parent.slice(i * 100, 100)).collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+
+        // Ten slices of one batch cost what the batch does, not ten times it.
+        let (_queue_outputs, queue) =
+            producer_outputs([0], false, limits(16, usize::MAX, WAIT), &pool);
+        for slice in &slices {
+            assert!(queue[0].send(slice.clone()).await.unwrap());
+        }
+        assert_eq!(pool.reserved(), 4000);
+
+        let (_broadcast_outputs, broadcast) =
+            producer_outputs([0], true, limits(1, usize::MAX, WAIT), &pool);
+        for slice in &slices {
+            assert!(broadcast[0].send(slice.clone()).await.unwrap());
+        }
+        assert_eq!(pool.reserved(), 8000);
     }
 }
