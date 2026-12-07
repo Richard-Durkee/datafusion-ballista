@@ -68,6 +68,8 @@ type CancellableStageIds = HashSet<usize>;
 struct CachedStage {
     boundary: Arc<dyn ExecutionPlan>,
     output_partition_count: usize,
+    /// Whether `output_partition_count` comes from the adapted writer yet.
+    adapted: bool,
 }
 
 impl CachedStage {
@@ -76,6 +78,7 @@ impl CachedStage {
         Self {
             boundary,
             output_partition_count,
+            adapted: false,
         }
     }
 }
@@ -446,6 +449,7 @@ impl AdaptivePlanner {
         let CachedStage {
             boundary,
             output_partition_count,
+            ..
         } = self.runnable_stage_cache.get(&stage_id).ok_or(
             datafusion::error::DataFusionError::Execution(
                 "Can't find active cache resolve".into(),
@@ -580,10 +584,19 @@ impl AdaptivePlanner {
                         .shuffle_output_partitioning()
                         .map(|partitioning| partitioning.partition_count())
                         .unwrap_or_else(|| stage.plan.input_partition_count());
-                    self.runnable_stage_cache
+                    let cached = self
+                        .runnable_stage_cache
                         .get_mut(&stage.plan.stage_id())
-                        .unwrap()
-                        .output_partition_count = output_count;
+                        .unwrap();
+                    // A running stage is adapted again on every call, from a
+                    // plan a replan may have rewritten since. Its tasks run
+                    // the writer from the first adaptation, which the graph
+                    // keeps, so only that one says how many partitions the
+                    // stage writes.
+                    if !cached.adapted {
+                        cached.output_partition_count = output_count;
+                        cached.adapted = true;
+                    }
                 }
 
                 let stages_to_cancel = self

@@ -27,6 +27,8 @@ mod coalesce_rule;
 mod column_statistics;
 /// Jobs in which one input finishes with no rows
 mod empty_input;
+/// A replan that rewrites the input of a finished stage
+mod finished_stage_rewrite;
 /// Job-failure lifecycle tests for the adaptive graph
 mod job_failure;
 /// Job-success lifecycle tests for the adaptive graph
