@@ -1,0 +1,287 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Nightly TPC-DS timing comparison between main and main as it was a day
+# earlier, to catch performance regressions.
+#
+# Shared runners are too noisy to compare times across runs, so both builds run
+# in the same job, on the same runner and the same data, in the order baseline,
+# candidate, candidate, baseline. Each build's time for a query is its best
+# run, and its worst run is shown next to it, so the report says how noisy that
+# night's runner was.
+#
+# The report goes to the run summary. Slower queries are reported, not failed
+# on, until we know how much the times vary between nights. The job fails, and
+# files an issue, when a query fails in the candidate but passed in the
+# baseline.
+
+name: TPC-DS nightly performance
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: "Baseline commit (default: main as it was 24 hours ago)"
+        required: false
+        default: ""
+      scale_factor:
+        description: "TPC-DS scale factor"
+        required: false
+        default: "10"
+
+concurrency:
+  group: ${{ github.repository }}-${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  SCALE_FACTOR: ${{ inputs.scale_factor || '10' }}
+
+jobs:
+  measure:
+    name: Run TPC-DS SF${{ inputs.scale_factor || '10' }} on both builds
+    if: github.event_name != 'schedule' || github.repository == 'apache/datafusion-ballista'
+    runs-on: ubuntu-latest
+    container:
+      image: amd64/rust
+    # Container steps run under `sh` by default, and these use bash features.
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 300
+    outputs:
+      skipped: ${{ steps.baseline.outputs.skipped }}
+      baseline: ${{ steps.baseline.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # The baseline is an older commit of the same branch.
+          fetch-depth: 0
+
+      - name: Pick the baseline commit
+        id: baseline
+        env:
+          BASELINE_INPUT: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ -n "$BASELINE_INPUT" ]]; then
+            BASELINE=$(git rev-parse --verify "${BASELINE_INPUT}^{commit}")
+          else
+            BASELINE=$(git rev-list -1 --first-parent --before="24 hours ago" HEAD)
+          fi
+          CANDIDATE=$(git rev-parse HEAD)
+          echo "baseline=$BASELINE" >> "$GITHUB_OUTPUT"
+          echo "candidate=$CANDIDATE" >> "$GITHUB_OUTPUT"
+          if [[ "$BASELINE" == "$CANDIDATE" ]]; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            echo "No new commits since the baseline \`$BASELINE\`, nothing to compare." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skipped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # `nc` backs the port readiness probes in ci/scripts/ballista_cluster.sh.
+      - name: Install netcat
+        if: steps.baseline.outputs.skipped == 'false'
+        run: |
+          apt-get update
+          apt-get install -y netcat-traditional
+
+      - name: Setup Rust toolchain
+        if: steps.baseline.outputs.skipped == 'false'
+        uses: ./.github/actions/setup-builder
+
+      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 #2.9.2
+        if: steps.baseline.outputs.skipped == 'false'
+        with:
+          shared-key: tpcds-perf
+
+      # `release-nonlto` rather than the `tpch-ci` profile the correctness
+      # suites use: `tpch-ci` is opt-level 1, which is not what anyone runs.
+      - name: Build both commits
+        if: steps.baseline.outputs.skipped == 'false'
+        env:
+          BASELINE: ${{ steps.baseline.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          build() {
+            local src=$1 dest=$2
+            # One target directory for both, so the dependencies the two
+            # commits share are compiled once.
+            (cd "$src" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+              cargo build --profile release-nonlto --locked \
+                -p ballista-scheduler \
+                -p ballista-executor \
+                -p ballista-benchmarks)
+            mkdir -p "$dest"
+            cp "$GITHUB_WORKSPACE"/target/release-nonlto/ballista-scheduler \
+              "$GITHUB_WORKSPACE"/target/release-nonlto/ballista-executor \
+              "$GITHUB_WORKSPACE"/target/release-nonlto/tpcds "$dest/"
+          }
+          build "$GITHUB_WORKSPACE" "$RUNNER_TEMP/candidate"
+          git worktree add --detach "$RUNNER_TEMP/baseline-src" "$BASELINE"
+          build "$RUNNER_TEMP/baseline-src" "$RUNNER_TEMP/baseline"
+          df -h "$RUNNER_TEMP"
+
+      - name: Install tpcgen-cli
+        if: steps.baseline.outputs.skipped == 'false'
+        run: |
+          cargo install --git https://github.com/clflushopt/tpchgen-rs \
+            --rev 573fd0018dd1b41e52880162f615e9903418c397 --locked tpcgen-cli
+
+      - name: Generate TPC-DS data
+        if: steps.baseline.outputs.skipped == 'false'
+        run: |
+          mkdir -p "$RUNNER_TEMP/tpcds-data"
+          tpcgen-cli tpcds parquet \
+            --scale-factor "$SCALE_FACTOR" \
+            --output-dir "$RUNNER_TEMP/tpcds-data"
+          df -h "$RUNNER_TEMP"
+
+      - name: Run the suite on both builds
+        if: steps.baseline.outputs.skipped == 'false'
+        timeout-minutes: 240
+        env:
+          CLUSTER_DIR: ${{ runner.temp }}
+          DATA_DIR: ${{ runner.temp }}/tpcds-data
+        run: |
+          set -euo pipefail
+          # Read the data once so neither build pays for a cold page cache.
+          find "$DATA_DIR" -type f -exec cat {} + > /dev/null
+
+          run_suite() {
+            local build=$1 src=$2 round=$3
+            local out="$RUNNER_TEMP/results/$build-$round"
+            mkdir -p "$out"
+            echo "::group::$build, run $round"
+            # Each build's own cluster script, which passes the flags its
+            # binaries accept.
+            local cluster="$src/ci/scripts/ballista_cluster.sh"
+            BALLISTA_BIN_DIR="$RUNNER_TEMP/$build" "$cluster" start
+            # From the build's own checkout, because the runner reads the
+            # query files relative to the working directory. The same settings
+            # as the TPC-DS correctness suite. A failed query is recorded in the
+            # summary and compared, so it must not end the loop.
+            (cd "$src" && "$RUNNER_TEMP/$build/tpcds" \
+              --host 127.0.0.1 --port 50050 \
+              --path "$DATA_DIR" \
+              --partitions 16 \
+              --output "$out" \
+              -c datafusion.optimizer.prefer_hash_join=false) \
+              || echo "Some queries failed on the $build build"
+            BALLISTA_BIN_DIR="$RUNNER_TEMP/$build" "$cluster" stop
+            mv "$CLUSTER_DIR/scheduler.log" "$out/" || true
+            mv "$CLUSTER_DIR/executor.log" "$out/" || true
+            rm -rf "$CLUSTER_DIR/work"
+            echo "::endgroup::"
+            # Without a summary the run failed before any query, for example
+            # on bad flags, and there is nothing to compare.
+            if ! compgen -G "$out/tpcds-*.json" > /dev/null; then
+              echo "::error::The $build build, run $round, wrote no summary; see its log above"
+              exit 1
+            fi
+          }
+
+          baseline_src="$RUNNER_TEMP/baseline-src"
+          run_suite baseline "$baseline_src" 1
+          run_suite candidate "$GITHUB_WORKSPACE" 1
+          run_suite candidate "$GITHUB_WORKSPACE" 2
+          run_suite baseline "$baseline_src" 2
+
+      - name: Stop Ballista cluster
+        # Only does anything when the run step timed out with a cluster up.
+        if: ${{ !success() }}
+        env:
+          CLUSTER_DIR: ${{ runner.temp }}
+        run: ci/scripts/ballista_cluster.sh stop || true
+
+      - name: Upload results
+        if: ${{ !cancelled() && steps.baseline.outputs.skipped == 'false' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: tpcds-perf-results
+          retention-days: 30
+          path: ${{ runner.temp }}/results/
+          # A failed build or data step leaves nothing, and has its own error.
+          if-no-files-found: warn
+
+  report:
+    name: Compare the builds
+    needs: measure
+    if: ${{ !cancelled() && needs.measure.result == 'success' && needs.measure.outputs.skipped == 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: tpcds-perf-results
+          path: results
+
+      - name: Write the report
+        # Exits non-zero when a query failed in the candidate only, which
+        # fails the job and files the nightly issue below.
+        shell: bash
+        env:
+          BASELINE: ${{ needs.measure.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          status=0
+          python3 ci/scripts/compare_tpc_runs.py \
+            --baseline results/baseline-*/tpcds-*.json \
+            --candidate results/candidate-*/tpcds-*.json \
+            --baseline-label "$BASELINE" \
+            --candidate-label "$GITHUB_SHA" \
+            > report.md || status=$?
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+          exit "$status"
+
+  # Nobody watches the nightly run, so a failure files an issue. Repeated
+  # failures comment on the open issue instead of filing a new one each night.
+  report_nightly_failure:
+    name: Report Nightly Failure
+    needs: [measure, report]
+    if: failure() && github.event_name == 'schedule' && github.repository == 'apache/datafusion-ballista'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: File or update issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Nightly TPC-DS performance run failed"
+          BODY="The nightly TPC-DS performance run failed on \`${GITHUB_SHA}\`: ${RUN_URL}"
+
+          ISSUE=$(gh issue list --state open --search "in:title \"${TITLE}\"" \
+            --json number,title --jq "map(select(.title == \"${TITLE}\")) | .[0].number // empty")
+
+          if [[ -n "$ISSUE" ]]
+          then
+            gh issue comment "$ISSUE" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi
