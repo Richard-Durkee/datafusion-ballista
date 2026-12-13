@@ -29,6 +29,12 @@
 //! declared output ordering. Batches within an output partition are
 //! globally sorted on the merge key.
 //!
+//! An output partition with a single source skips the merge, which could not
+//! change that source's order. Its small batches are coalesced towards
+//! `batch_size` and it is cut at the limit. This is the usual case under an
+//! ORDER BY, where the adaptive planner reads one upstream partition per
+//! output partition.
+//!
 //! Trade-offs vs. the regular reader:
 //!
 //! - No permit-based fetch governor. Backpressure flows from the merge
@@ -65,6 +71,7 @@ use crate::extension::SessionConfigExt;
 use crate::serde::scheduler::PartitionLocation;
 use crate::utils::GrpcClientConfig;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, Statistics, internal_err};
 use datafusion::error::DataFusionError;
@@ -73,16 +80,19 @@ use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr,
 };
+use datafusion::physical_plan::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
 use datafusion::physical_plan::sorts::streaming_merge::StreamingMergeBuilder;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, apply_expression_roots,
 };
-use futures::TryStreamExt;
+use futures::{Stream, StreamExt, TryStreamExt};
 use log::debug;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 /// Render per-partition bounds the way `RangeFilterExec` renders its own, so
 /// a plan shows whether the reader narrowed its reads and to what.
@@ -309,6 +319,15 @@ impl ExecutionPlan for RangeShuffleReaderExec {
             )
         })?;
 
+        if self.fetch == Some(0) {
+            // Registers this partition's metrics, as the merge would have.
+            let _baseline = BaselineMetrics::new(&self.metrics, output_partition);
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::empty(),
+            )));
+        }
+
         let locations = self.partition[output_partition].clone();
         let (local_locations, remote_locations) = local_remote_read_split(
             work_dir,
@@ -421,6 +440,19 @@ impl ExecutionPlan for RangeShuffleReaderExec {
         }
 
         let baseline = BaselineMetrics::new(&self.metrics, output_partition);
+
+        // Merging one source cannot change its order, so skip the merge.
+        if sub_streams.len() == 1 {
+            let source = sub_streams.pop().expect("one source");
+            return Ok(Box::pin(SingleSourceStream::new(
+                source,
+                self.schema.clone(),
+                config.batch_size(),
+                self.fetch,
+                baseline,
+            )));
+        }
+
         let reservation = MemoryConsumer::new(format!(
             "RangeShuffleReaderExec[stage={},out={}]",
             self.stage_id, output_partition,
@@ -472,6 +504,121 @@ impl ExecutionPlan for RangeShuffleReaderExec {
             return Ok(Arc::new(stats));
         }
         Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+    }
+}
+
+/// Reads one source in place of a merge over one stream.
+///
+/// It keeps what the merge gives a consumer: batches coalesced towards
+/// `batch_size` and carrying the reader's schema, the limit, the stream ending
+/// at the first error, and the same baseline metrics. As in the merge,
+/// `elapsed_compute` leaves out the time spent polling the source.
+///
+/// Unlike the merge, a source batch over half of `batch_size` is passed on
+/// without a copy, so a source that wrote batches larger than `batch_size`
+/// yields them as they are. The regular shuffle reader does the same.
+struct SingleSourceStream {
+    schema: SchemaRef,
+    /// `None` once the source is exhausted, the limit is reached, or it
+    /// failed. Dropping it early lets a remote fetch close.
+    input: Option<SendableRecordBatchStream>,
+    coalescer: LimitedBatchCoalescer,
+    failed: bool,
+    baseline: BaselineMetrics,
+}
+
+impl SingleSourceStream {
+    fn new(
+        input: SendableRecordBatchStream,
+        schema: SchemaRef,
+        batch_size: usize,
+        fetch: Option<usize>,
+        baseline: BaselineMetrics,
+    ) -> Self {
+        Self {
+            coalescer: LimitedBatchCoalescer::new(schema.clone(), batch_size, fetch),
+            schema,
+            input: Some(input),
+            failed: false,
+            baseline,
+        }
+    }
+
+    /// Finishes the coalescer and releases the source.
+    fn finish(&mut self) -> Result<()> {
+        self.input = None;
+        self.coalescer.finish()
+    }
+
+    /// Batches the coalescer passed through keep the source's schema; rebuild
+    /// them on the reader's, as the merge does for every batch it emits.
+    fn conform(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        if Arc::ptr_eq(&batch.schema(), &self.schema) || batch.schema() == self.schema {
+            Ok(batch)
+        } else {
+            Ok(RecordBatch::try_new(
+                self.schema.clone(),
+                batch.columns().to_vec(),
+            )?)
+        }
+    }
+
+    fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch>>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        loop {
+            {
+                let _timer = self.baseline.elapsed_compute().timer();
+                if let Some(batch) = self.coalescer.next_completed_batch() {
+                    let batch = self.conform(batch);
+                    if batch.is_err() {
+                        self.failed = true;
+                        self.input = None;
+                    }
+                    return Poll::Ready(Some(batch));
+                }
+            }
+            let Some(input) = self.input.as_mut() else {
+                return Poll::Ready(None);
+            };
+            let polled = ready!(input.poll_next_unpin(cx));
+            let elapsed_compute = self.baseline.elapsed_compute().clone();
+            let _timer = elapsed_compute.timer();
+            let step = match polled {
+                None => self.finish(),
+                Some(Ok(batch)) if batch.num_rows() == 0 => Ok(()),
+                Some(Ok(batch)) => match self.coalescer.push_batch(batch) {
+                    Ok(PushBatchStatus::Continue) => Ok(()),
+                    Ok(PushBatchStatus::LimitReached) => self.finish(),
+                    Err(e) => Err(e),
+                },
+                Some(Err(e)) => Err(e),
+            };
+            if let Err(e) = step {
+                self.failed = true;
+                self.input = None;
+                return Poll::Ready(Some(Err(e)));
+            }
+        }
+    }
+}
+
+impl Stream for SingleSourceStream {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let poll = self.poll_inner(cx);
+        self.baseline.record_poll(poll)
+    }
+}
+
+impl RecordBatchStream for SingleSourceStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
     }
 }
 
@@ -560,9 +707,8 @@ mod tests {
         assert_eq!(all, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
-    /// If the caller only has one source per output partition, the reader
-    /// must still work — StreamingMerge over 1 stream is a valid degenerate
-    /// case.
+    /// One source per output partition skips the merge and must still return
+    /// the source's rows in order.
     #[tokio::test]
     async fn passes_through_single_source() {
         let dir = tempdir().unwrap();
@@ -608,6 +754,250 @@ mod tests {
             })
             .collect();
         assert_eq!(all, vec![10.0, 20.0, 30.0]);
+    }
+
+    fn values(batches: &[RecordBatch]) -> Vec<f64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    fn v_ordering() -> LexOrdering {
+        LexOrdering::new(vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "v", 0,
+        )))])
+        .unwrap()
+    }
+
+    /// Writes one IPC file per entry of `sources` (each a list of batches) and
+    /// returns a reader whose output partition 0 reads all of them.
+    fn reader_over(
+        work_dir: &std::path::Path,
+        job: &str,
+        stage_id: usize,
+        sources: &[Vec<Vec<f64>>],
+    ) -> RangeShuffleReaderExec {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, false)]));
+        let mut locations = vec![];
+        for (i, batches) in sources.iter().enumerate() {
+            let loc = make_location(job, stage_id, i);
+            let path = loc.path(work_dir.to_str().unwrap()).expect("path");
+            let batches: Vec<RecordBatch> = batches
+                .iter()
+                .map(|vals| sorted_batch(schema.clone(), vals))
+                .collect();
+            write_ipc_stream(&path, &batches);
+            locations.push(loc);
+        }
+        RangeShuffleReaderExec::try_new(stage_id, vec![locations], schema, v_ordering())
+            .unwrap()
+            .with_work_dir(work_dir.to_string_lossy().to_string())
+    }
+
+    fn ctx_with_batch_size(batch_size: usize) -> Arc<TaskContext> {
+        use datafusion::prelude::SessionConfig;
+        SessionContext::new_with_config(SessionConfig::new().with_batch_size(batch_size))
+            .task_ctx()
+    }
+
+    fn output_rows(reader: &RangeShuffleReaderExec) -> Option<usize> {
+        reader.metrics().and_then(|m| m.output_rows())
+    }
+
+    /// A single source is coalesced to `batch_size` like the merge would emit
+    /// it, and the reader's metrics record its output rows.
+    #[tokio::test]
+    async fn single_source_coalesces_and_records_metrics() {
+        let dir = tempdir().unwrap();
+        let reader = reader_over(
+            dir.path(),
+            "job-single-coalesce",
+            4,
+            &[vec![
+                vec![1.0, 2.0],
+                vec![3.0],
+                vec![4.0, 5.0],
+                vec![6.0, 7.0],
+            ]],
+        );
+
+        let stream = reader.execute(0, ctx_with_batch_size(4)).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(values(&batches), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let sizes: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+        assert_eq!(sizes, vec![4, 3]);
+        assert_eq!(output_rows(&reader), Some(7));
+    }
+
+    /// Batches from a single source carry the reader's schema, as the merge's
+    /// do, even when the file was written without the reader's metadata, and
+    /// the batch count reaches the metrics.
+    #[tokio::test]
+    async fn single_source_batches_use_reader_schema() {
+        let dir = tempdir().unwrap();
+        let src = reader_over(
+            dir.path(),
+            "job-single-schema",
+            8,
+            &[vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]],
+        );
+        let schema = Arc::new(
+            Schema::new(vec![Field::new("v", DataType::Float64, false)]).with_metadata(
+                std::collections::HashMap::from([(
+                    "origin".to_string(),
+                    "reader".to_string(),
+                )]),
+            ),
+        );
+        let reader = RangeShuffleReaderExec::try_new(
+            8,
+            src.partition.clone(),
+            schema.clone(),
+            v_ordering(),
+        )
+        .unwrap()
+        .with_work_dir(dir.path().to_string_lossy().to_string());
+
+        // Batch size 4: the six-row batch is over half of it, so the
+        // coalescer passes it on whole rather than copying it.
+        let stream = reader.execute(0, ctx_with_batch_size(4)).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(values(&batches), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(batches.len(), 1);
+        for batch in &batches {
+            assert_eq!(batch.schema(), schema);
+        }
+        let metrics = reader.metrics().unwrap();
+        let output_batches = metrics
+            .sum(|m| {
+                matches!(
+                    m.value(),
+                    datafusion::physical_plan::metrics::MetricValue::OutputBatches(_)
+                )
+            })
+            .map(|v| v.as_usize());
+        assert_eq!(output_batches, Some(batches.len()));
+    }
+
+    fn single_source_over(
+        items: Vec<Result<RecordBatch>>,
+        then_panic: bool,
+        batch_size: usize,
+        fetch: Option<usize>,
+    ) -> (SingleSourceStream, SchemaRef) {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, false)]));
+        let tail = futures::stream::once(async move {
+            if then_panic {
+                panic!("source polled after the limit was reached");
+            }
+            None
+        })
+        .filter_map(futures::future::ready);
+        let source = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            futures::stream::iter(items).chain(tail),
+        ));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let stream = SingleSourceStream::new(
+            source,
+            schema.clone(),
+            batch_size,
+            fetch,
+            BaselineMetrics::new(&metrics, 0),
+        );
+        (stream, schema)
+    }
+
+    /// The stream ends at the first error, as the merge does, without
+    /// flushing rows it had buffered.
+    #[tokio::test]
+    async fn single_source_ends_at_first_error() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, false)]));
+        let (mut stream, _) = single_source_over(
+            vec![
+                Ok(sorted_batch(schema.clone(), &[1.0, 2.0])),
+                Err(DataFusionError::Execution("boom".into())),
+                Ok(sorted_batch(schema, &[3.0])),
+            ],
+            false,
+            8,
+            None,
+        );
+        assert!(matches!(stream.next().await, Some(Err(_))));
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+    }
+
+    /// Reaching the limit stops reading the source.
+    #[tokio::test]
+    async fn single_source_stops_reading_at_limit() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Float64, false)]));
+        let (stream, _) = single_source_over(
+            vec![Ok(sorted_batch(schema, &[1.0, 2.0, 3.0]))],
+            true,
+            8,
+            Some(2),
+        );
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(values(&batches), vec![1.0, 2.0]);
+    }
+
+    /// A limit on a single source returns exactly the first `fetch` rows.
+    #[tokio::test]
+    async fn single_source_respects_fetch() {
+        let dir = tempdir().unwrap();
+        let reader = reader_over(
+            dir.path(),
+            "job-single-fetch",
+            5,
+            &[vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]],
+        )
+        .with_fetch_limit(Some(3));
+
+        let stream = reader.execute(0, ctx_with_batch_size(8192)).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(values(&batches), vec![1.0, 2.0, 3.0]);
+        assert_eq!(output_rows(&reader), Some(3));
+
+        let reader = reader.with_fetch_limit(Some(0));
+        let stream = reader.execute(0, ctx_with_batch_size(8192)).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert!(batches.is_empty());
+    }
+
+    /// Several sources still go through the merge, with the limit applied to
+    /// the merged order and output rows recorded.
+    #[tokio::test]
+    async fn multi_source_merges_with_fetch() {
+        let dir = tempdir().unwrap();
+        let reader = reader_over(
+            dir.path(),
+            "job-multi-fetch",
+            6,
+            &[
+                vec![vec![1.0, 4.0], vec![7.0]],
+                vec![vec![2.0, 5.0]],
+                vec![vec![3.0, 6.0, 8.0]],
+            ],
+        )
+        .with_fetch_limit(Some(5));
+
+        let stream = reader.execute(0, ctx_with_batch_size(2)).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert_eq!(values(&batches), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(output_rows(&reader), Some(5));
     }
 
     /// Empty partitions.len() > 0 with all-empty inner locations must return
