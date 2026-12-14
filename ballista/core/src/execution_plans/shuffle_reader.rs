@@ -29,7 +29,7 @@ use crate::execution_plans::sort_shuffle::{
 };
 use crate::extension::{BallistaConfigGrpcEndpoint, SessionConfigExt};
 use crate::serde::scheduler::{PartitionLocation, PartitionStats, ShuffleFileKind};
-use crate::utils::{GrpcClientConfig, with_retry};
+use crate::utils::{GrpcClientConfig, SHUFFLE_FILE_BUFFER_SIZE, with_retry};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::ipc::reader::StreamReader;
@@ -1428,7 +1428,7 @@ fn fetch_partition_local_inner(
         ))
     })?;
     // TODO: make this configurable
-    let file = BufReader::with_capacity(256 * 1024, file);
+    let file = BufReader::with_capacity(SHUFFLE_FILE_BUFFER_SIZE, file);
     // Safety: setting `skip_validation` requires `unsafe`, user assures data is valid
     let reader = unsafe {
         StreamReader::try_new(file, None)

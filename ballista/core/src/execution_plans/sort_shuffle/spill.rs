@@ -32,7 +32,7 @@
 
 use crate::JobId;
 use crate::error::{BallistaError, Result};
-use crate::utils::create_write_options;
+use crate::utils::{SHUFFLE_FILE_BUFFER_SIZE, create_write_options};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
@@ -165,7 +165,7 @@ impl SpillManager {
     ) -> Result<(u64, u64)> {
         let file = self.open_spill_file(partition_id)?;
         let (sink, stats) = write_ipc_stream(
-            BufWriter::new(file),
+            BufWriter::with_capacity(SHUFFLE_FILE_BUFFER_SIZE, file),
             &self.schema,
             &self.write_options,
             batches,

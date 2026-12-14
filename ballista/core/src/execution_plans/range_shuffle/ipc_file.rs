@@ -58,7 +58,9 @@ use log::{debug, error};
 
 use crate::error::{BallistaError, Result};
 use crate::serde::scheduler::PartitionStats;
-use crate::utils::{compact_sparse_view_columns, create_write_options};
+use crate::utils::{
+    SHUFFLE_FILE_BUFFER_SIZE, compact_sparse_view_columns, create_write_options,
+};
 
 /// Leading bytes of an Arrow IPC file: the `ARROW1` magic plus two padding
 /// bytes. An IPC stream opens with a continuation marker instead, so the two
@@ -182,7 +184,7 @@ pub fn open_ipc_file(path: &Path) -> Result<FileReader<BufReader<File>>> {
             "Failed to open range shuffle file {path:?}: {e:?}"
         ))
     })?;
-    let file = BufReader::with_capacity(256 * 1024, file);
+    let file = BufReader::with_capacity(SHUFFLE_FILE_BUFFER_SIZE, file);
     // Safety: setting `skip_validation` requires `unsafe`, user assures data is valid
     let reader = unsafe {
         FileReader::try_new(file, None)
@@ -227,7 +229,7 @@ where
 
             let options = create_write_options(compression_type)?;
             let mut writer = FileWriter::try_new_with_options(
-                BufWriter::new(file),
+                BufWriter::with_capacity(SHUFFLE_FILE_BUFFER_SIZE, file),
                 schema.as_ref(),
                 options,
             )?;

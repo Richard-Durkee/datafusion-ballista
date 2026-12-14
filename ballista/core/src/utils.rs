@@ -240,6 +240,13 @@ pub fn default_config_producer() -> SessionConfig {
 /// level 3 (lz4: 4.29 GB), and wrote 7-10% faster.
 pub const SHUFFLE_ZSTD_COMPRESSION_LEVEL: i32 = 1;
 
+/// Buffer size for reading and writing local shuffle and spill files.
+///
+/// The IPC writers issue several small writes per batch (one per buffer,
+/// plus the message header and padding), so the default 8 KiB `BufWriter`
+/// makes a `write` syscall every few batches when batches are small.
+pub const SHUFFLE_FILE_BUFFER_SIZE: usize = 256 * 1024;
+
 /// Creates [IpcWriteOptions] using the compression codec configured in the
 /// BallistaConfig. zstd uses [`SHUFFLE_ZSTD_COMPRESSION_LEVEL`].
 pub fn create_write_options(
@@ -320,10 +327,11 @@ pub async fn write_stream_to_disk(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<RecordBatch>(channel_capacity);
 
     let handle = tokio::task::spawn_blocking(move || -> Result<u64> {
-        let file = BufWriter::new(File::create(&path_owned).map_err(|e| {
+        let file = File::create(&path_owned).map_err(|e| {
             error!("Failed to create partition file at {:?}: {e:?}", path_owned);
             BallistaError::IoError(e)
-        })?);
+        })?;
+        let file = BufWriter::with_capacity(SHUFFLE_FILE_BUFFER_SIZE, file);
 
         let options = create_write_options(compression_type)?;
 
@@ -877,6 +885,65 @@ mod tests {
         array: &GenericByteViewArray<T>,
     ) -> usize {
         array.data_buffers().iter().map(|b| b.len()).sum()
+    }
+
+    /// Many small batches, several times the write buffer in total, read
+    /// back unchanged, and the reported size is the size on disk.
+    #[tokio::test]
+    async fn write_stream_to_disk_round_trips_small_batches() {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::ipc::reader::StreamReader;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let batches: Vec<RecordBatch> = (0..2000)
+            .map(|b| {
+                let ids = (0..256).map(|i| b * 256 + i);
+                let names = ids.clone().map(|i| format!("name {i}"));
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(ids)),
+                        Arc::new(StringArray::from_iter_values(names)),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        for compression in [None, Some(CompressionType::ZSTD)] {
+            let path = dir.path().join(format!("{compression:?}.arrow"));
+            let mut stream: Pin<Box<dyn RecordBatchStream + Send>> =
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&schema),
+                    futures::stream::iter(batches.clone().into_iter().map(Ok)),
+                ));
+            let stats = write_stream_to_disk(
+                &mut stream,
+                &path,
+                &metrics::Time::new(),
+                8,
+                compression,
+            )
+            .await
+            .unwrap();
+
+            let file_len = std::fs::metadata(&path).unwrap().len();
+            assert!(file_len > 4 * SHUFFLE_FILE_BUFFER_SIZE as u64);
+            assert_eq!(stats.num_bytes, Some(file_len));
+            assert_eq!(stats.num_batches, Some(2000));
+            assert_eq!(stats.num_rows, Some(2000 * 256));
+            let read: Vec<RecordBatch> =
+                StreamReader::try_new(File::open(&path).unwrap(), None)
+                    .unwrap()
+                    .collect::<std::result::Result<_, _>>()
+                    .unwrap();
+            assert_eq!(read, batches, "{compression:?}");
+        }
     }
 
     #[test]

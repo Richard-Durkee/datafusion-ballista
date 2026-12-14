@@ -49,7 +49,7 @@ use crate::JobId;
 use crate::extension::SessionConfigExt;
 use crate::serde::protobuf::{ShuffleWritePartition, TaskColumnStats};
 
-use crate::utils::create_write_options;
+use crate::utils::{SHUFFLE_FILE_BUFFER_SIZE, create_write_options};
 use datafusion::arrow::datatypes::{SchemaRef, UInt64Type};
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::StreamWriter;
@@ -967,7 +967,7 @@ fn write_task_consolidated(
     debug!("Writing consolidated shuffle output to {:?}", data_path);
 
     let file = File::create(&data_path)?;
-    let mut output = BufWriter::new(file);
+    let mut output = BufWriter::with_capacity(SHUFFLE_FILE_BUFFER_SIZE, file);
 
     let opts = create_write_options(compression_type)?;
 
