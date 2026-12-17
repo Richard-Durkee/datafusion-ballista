@@ -536,16 +536,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 
         let mut jobs = vec![];
         for job_id in &job_ids {
-            if let Some(cached) = self.get_active_execution_graph(job_id) {
-                let graph = cached.read().await;
-                jobs.push(graph.deref().into());
-            } else {
-                let overview = self.state
-                    .get_job_overview(job_id)
-                    .await?
-                    .ok_or_else(|| BallistaError::Internal(format!("Error getting job overview, no execution graph found for job {job_id}")))?;
-                jobs.push(overview);
-            }
+            jobs.extend(self.get_job_overview(job_id).await?);
         }
         Ok(jobs)
     }
@@ -557,35 +548,46 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 
         let mut jobs = vec![];
         for job_id in &job_ids {
-            if let Some(cached) = self.get_active_execution_graph(job_id) {
-                let graph = cached.read().await;
-                jobs.push(graph.deref().into());
-            } else if let Some(overview) = self.state.get_job_overview(job_id).await? {
-                jobs.push(overview);
-            } else if let Some(job_status) = self.state.get_job_status(job_id).await? {
-                let (start_time, end_time) = match &job_status.status {
-                    Some(job_status::Status::Running(r)) => (r.started_at, 0),
-                    Some(job_status::Status::Successful(s)) => (s.started_at, s.ended_at),
-                    Some(job_status::Status::Failed(f)) => (f.started_at, f.ended_at),
-                    // Queued jobs have no start or end time yet
-                    _ => (0, 0),
-                };
-                jobs.push(JobOverview {
-                    job_id: job_status.job_id.clone().into(),
-                    job_name: job_status.job_name.clone(),
-                    status: job_status,
-                    start_time,
-                    end_time,
-                    num_stages: 0,
-                    completed_stages: 0,
-                });
-            } else {
-                warn!(
-                    "Job {job_id} not found in active cache, execution graph, or job status"
-                );
-            }
+            jobs.extend(self.get_job_overview(job_id).await?);
         }
         Ok(jobs)
+    }
+
+    /// The overview of one job. A job that never got a graph is described by
+    /// its status alone and shows no stages.
+    async fn get_job_overview(&self, job_id: &JobId) -> Result<Option<JobOverview>> {
+        if let Some(cached) = self.get_active_execution_graph(job_id) {
+            let graph = cached.read().await;
+            return Ok(Some(graph.deref().into()));
+        }
+        if let Some(overview) = self.state.get_job_overview(job_id).await? {
+            return Ok(Some(overview));
+        }
+        if let Some(overview) = self.state.get_dropped_graph_overview(job_id).await? {
+            return Ok(Some(overview));
+        }
+        let Some(job_status) = self.state.get_job_status(job_id).await? else {
+            warn!(
+                "Job {job_id} not found in active cache, execution graph, or job status"
+            );
+            return Ok(None);
+        };
+        let (start_time, end_time) = match &job_status.status {
+            Some(job_status::Status::Running(r)) => (r.started_at, 0),
+            Some(job_status::Status::Successful(s)) => (s.started_at, s.ended_at),
+            Some(job_status::Status::Failed(f)) => (f.started_at, f.ended_at),
+            // Queued jobs have no start or end time yet
+            _ => (0, 0),
+        };
+        Ok(Some(JobOverview {
+            job_id: job_status.job_id.clone().into(),
+            job_name: job_status.job_name.clone(),
+            status: job_status,
+            start_time,
+            end_time,
+            num_stages: 0,
+            completed_stages: 0,
+        }))
     }
 
     /// Get the status of of a job. First look in the active cache.
@@ -1319,7 +1321,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
 }
 
 /// Summary information about a job for display purposes.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JobOverview {
     /// Unique identifier for this job.
     pub job_id: JobId,

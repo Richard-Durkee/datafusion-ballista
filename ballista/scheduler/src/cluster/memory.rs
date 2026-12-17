@@ -43,7 +43,7 @@ use crate::state::session_manager::create_datafusion_context;
 use crate::state::task_manager::{JobInfoCache, JobOverview};
 use ballista_core::serde::protobuf::job_status::Status;
 use log::{error, warn};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::DerefMut;
 
 use std::sync::Arc;
@@ -346,6 +346,13 @@ pub struct InMemoryJobState {
     job_event_sender: ClusterEventSender<JobStateEvent>,
     /// Config producer
     config_producer: ConfigProducer,
+    /// How many completed jobs keep their graph, 0 for all of them
+    finished_graph_limit: usize,
+    /// Completed jobs that still have their graph, the oldest first. Only
+    /// maintained when there is a limit.
+    finished_graphs: parking_lot::Mutex<VecDeque<JobId>>,
+    /// Overviews of the completed jobs whose graph was dropped
+    dropped_graphs: DashMap<JobId, JobOverview>,
 }
 
 impl InMemoryJobState {
@@ -364,6 +371,44 @@ impl InMemoryJobState {
             session_builder,
             job_event_sender: ClusterEventSender::new(100),
             config_producer,
+            finished_graph_limit: 0,
+            finished_graphs: Default::default(),
+            dropped_graphs: Default::default(),
+        }
+    }
+
+    /// Keeps the graphs of the `limit` jobs that finished last, and only the
+    /// status of the others. 0, the default, keeps every graph.
+    pub fn with_finished_graph_limit(mut self, limit: usize) -> Self {
+        self.finished_graph_limit = limit;
+        self
+    }
+
+    /// Counts the graph just stored for `job_id` and drops the oldest ones
+    /// over the limit.
+    fn limit_finished_graphs(&self, job_id: &JobId) {
+        if self.finished_graph_limit == 0 {
+            return;
+        }
+        let mut evicted = vec![];
+        {
+            let mut finished = self.finished_graphs.lock();
+            if !finished.contains(job_id) {
+                finished.push_back(job_id.clone());
+            }
+            while finished.len() > self.finished_graph_limit {
+                evicted.extend(finished.pop_front());
+            }
+        }
+        for job_id in evicted {
+            // The entry is unlocked before the graph is dropped, which can
+            // take a while for a large job.
+            let graph = self.completed_jobs.get_mut(&job_id).and_then(|mut job| {
+                let graph = job.1.take()?;
+                self.dropped_graphs.insert(job_id.clone(), (&graph).into());
+                Some(graph)
+            });
+            drop(graph);
         }
     }
 }
@@ -460,6 +505,13 @@ impl JobState for InMemoryJobState {
             .and_then(|(_, graph)| graph.as_ref().map(JobOverview::from)))
     }
 
+    async fn get_dropped_graph_overview(
+        &self,
+        job_id: &JobId,
+    ) -> Result<Option<JobOverview>> {
+        Ok(self.dropped_graphs.get(job_id).map(|job| job.clone()))
+    }
+
     async fn try_acquire_job(
         &self,
         _job_id: &JobId,
@@ -482,6 +534,7 @@ impl JobState for InMemoryJobState {
 
             self.completed_jobs
                 .insert(job_id.to_owned(), (status.clone(), Some(graph.cloned())));
+            self.limit_finished_graphs(job_id);
         } else {
             // otherwise update running job
             if let Some(mut job_info) = self.running_jobs.get_mut(job_id) {
@@ -548,6 +601,8 @@ impl JobState for InMemoryJobState {
         if self.completed_jobs.remove(job_id).is_none() {
             warn!("Tried to delete non-existent job {job_id} from state");
         }
+        self.finished_graphs.lock().retain(|id| id != job_id);
+        self.dropped_graphs.remove(job_id);
         Ok(())
     }
 
@@ -693,6 +748,7 @@ impl CacheState for InMemoryCacheState {
 
 #[cfg(test)]
 mod test {
+    use crate::state::execution_graph::{ExecutionGraph, ExecutionGraphBox};
     use std::sync::Arc;
 
     use crate::cluster::memory::{
@@ -748,6 +804,47 @@ mod test {
             .await?;
         test_job_lifecycle(job_state(), Box::new(test_join_plan(4).await)).await?;
 
+        Ok(())
+    }
+
+    /// Finishes the aggregation job "job" in `state` under the name `job_id`.
+    async fn finish_job(state: &InMemoryJobState, job_id: &JobId) -> Result<()> {
+        let mut graph = test_aggregation_plan(2).await;
+        crate::test_utils::drain_tasks(&mut graph)?;
+        graph.succeed_job()?;
+        let graph: ExecutionGraphBox = Box::new(graph);
+        state.save_job(job_id, &graph).await
+    }
+
+    #[tokio::test]
+    async fn only_the_last_finished_jobs_keep_their_graph() -> Result<()> {
+        let state = job_state().with_finished_graph_limit(2);
+        let ids: Vec<JobId> = (0..4).map(|i| JobId::from(format!("job-{i}"))).collect();
+        for id in &ids[..3] {
+            finish_job(&state, id).await?;
+        }
+        // Saving a job again does not count it twice.
+        finish_job(&state, &ids[2]).await?;
+
+        assert!(state.get_execution_graph(&ids[0]).await?.is_none());
+        assert!(state.get_execution_graph(&ids[1]).await?.is_some());
+        assert!(state.get_execution_graph(&ids[2]).await?.is_some());
+        // A job without its graph is still listed with its status and stages.
+        assert!(state.get_job_status(&ids[0]).await?.is_some());
+        let overview = state.get_dropped_graph_overview(&ids[0]).await?.unwrap();
+        assert!(overview.num_stages > 0);
+        assert_eq!(overview.completed_stages, overview.num_stages);
+        assert!(state.get_dropped_graph_overview(&ids[1]).await?.is_none());
+        assert_eq!(state.get_jobs().await?.len(), 3);
+
+        state.remove_job(&ids[0]).await?;
+        assert!(state.get_dropped_graph_overview(&ids[0]).await?.is_none());
+
+        // A removed job makes room for the next one.
+        state.remove_job(&ids[1]).await?;
+        finish_job(&state, &ids[3]).await?;
+        assert!(state.get_execution_graph(&ids[2]).await?.is_some());
+        assert!(state.get_execution_graph(&ids[3]).await?.is_some());
         Ok(())
     }
 

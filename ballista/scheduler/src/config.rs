@@ -140,6 +140,13 @@ pub struct Config {
         help = "Delayed interval for cleaning up finished job state."
     )]
     pub finished_job_state_clean_up_interval_seconds: u64,
+    /// Number of finished jobs whose execution graph is kept in memory.
+    #[arg(
+        long,
+        default_value_t = 1000,
+        help = "Number of finished jobs whose stages, plans and metrics stay in memory. Older jobs keep only their status. 0 means no limit."
+    )]
+    pub finished_job_graph_limit: usize,
     /// Task distribution policy (bias, round-robin).
     #[arg(
         long,
@@ -357,6 +364,10 @@ pub struct SchedulerConfig {
     pub finished_job_data_clean_up_interval_seconds: u64,
     /// The delayed interval for cleaning up finished job state stored in the backend, 0 means the cleaning up is disabled.
     pub finished_job_state_clean_up_interval_seconds: u64,
+    /// How many finished jobs keep their execution graph, which holds their
+    /// stages, plans and metrics. When more have finished, the ones that
+    /// finished first keep only their status. 0 means no limit.
+    pub finished_job_graph_limit: usize,
     /// The address advertised to clients for fetching result partitions over
     /// Arrow Flight, for example a result service (`ballista-result-service`)
     /// or a load balancer in front of one.
@@ -494,6 +505,7 @@ impl Default for SchedulerConfig {
             task_distribution: Default::default(),
             finished_job_data_clean_up_interval_seconds: 300,
             finished_job_state_clean_up_interval_seconds: 3600,
+            finished_job_graph_limit: 1000,
             advertise_flight_endpoint: None,
             job_resubmit_interval_ms: None,
             executor_termination_grace_period: 0,
@@ -643,6 +655,13 @@ impl SchedulerConfig {
         interval_seconds: u64,
     ) -> Self {
         self.finished_job_state_clean_up_interval_seconds = interval_seconds;
+        self
+    }
+
+    /// Sets how many finished jobs keep their execution graph. 0 means no
+    /// limit.
+    pub fn with_finished_job_graph_limit(mut self, limit: usize) -> Self {
+        self.finished_job_graph_limit = limit;
         self
     }
 
@@ -909,6 +928,7 @@ impl TryFrom<Config> for SchedulerConfig {
                 .finished_job_data_clean_up_interval_seconds,
             finished_job_state_clean_up_interval_seconds: opt
                 .finished_job_state_clean_up_interval_seconds,
+            finished_job_graph_limit: opt.finished_job_graph_limit,
             advertise_flight_endpoint: opt.advertise_flight_endpoint,
             job_resubmit_interval_ms: (opt.job_resubmit_interval_ms > 0)
                 .then_some(opt.job_resubmit_interval_ms),
