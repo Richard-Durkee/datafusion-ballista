@@ -390,6 +390,11 @@ pub(super) struct JobClient {
 }
 
 impl JobClient {
+    /// Records the jobs' metrics into `metrics` instead.
+    pub(super) fn with_metrics(self, metrics: Arc<ExecutionPlanMetricsSet>) -> Self {
+        Self { metrics, ..self }
+    }
+
     /// Submits `query` and waits until its results can be read. `job_id` is set
     /// as soon as the scheduler names the job. Dropping the future after that
     /// cancels the job.

@@ -34,7 +34,9 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::metrics::MetricBuilder;
+use datafusion::physical_plan::metrics::{
+    ExecutionPlanMetricsSet, MetricBuilder, MetricValue,
+};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
@@ -42,7 +44,7 @@ use log::info;
 use parking_lot::Mutex;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Results = BoxStream<'static, Result<RecordBatch>>;
 type JobIdHandle = Arc<Mutex<Option<JobId>>>;
@@ -113,22 +115,43 @@ pub(super) fn execute(
         let partition = client.partition;
         let single_id = JobIdHandle::default();
         let distributed_id = JobIdHandle::default();
+        // Each side records into its own set, and only the winner's is kept.
+        let single_metrics = Arc::new(ExecutionPlanMetricsSet::new());
+        let distributed_metrics = Arc::new(ExecutionPlanMetricsSet::new());
+        let single_client = client.clone().with_metrics(Arc::clone(&single_metrics));
+        let distributed_client = client.with_metrics(Arc::clone(&distributed_metrics));
+        let start = Instant::now();
         let single = Side::new(
-            client.clone().execute(single_query, Arc::clone(&single_id)),
+            single_client.execute(single_query, Arc::clone(&single_id)),
             Arc::clone(&single_id),
         );
-        let (winner, results) = race(single, delay, timeout, || {
+        let raced = race(single, delay, timeout, || {
             Side::new(
-                client.execute(distributed_query, Arc::clone(&distributed_id)),
+                distributed_client
+                    .execute(distributed_query, Arc::clone(&distributed_id)),
                 Arc::clone(&distributed_id),
             )
         })
-        .await?;
-
-        let (metric, winner_id) = match winner {
-            Winner::SingleExecutor => ("speculative_single_executor_won", single_id),
-            Winner::Distributed => ("speculative_distributed_won", distributed_id),
+        .await;
+        let (winner, results) = match raced {
+            Ok(won) => won,
+            Err(e) => {
+                *job_id.lock() = distributed_id.lock().clone();
+                return Err(e);
+            }
         };
+
+        let (metric, winner_id, winner_metrics) = match winner {
+            Winner::SingleExecutor => {
+                ("speculative_single_executor_won", single_id, single_metrics)
+            }
+            Winner::Distributed => (
+                "speculative_distributed_won",
+                distributed_id,
+                distributed_metrics,
+            ),
+        };
+        keep_winner_metrics(&metrics, &winner_metrics, start.elapsed());
         MetricBuilder::new(&metrics)
             .counter(metric, partition)
             .add(1);
@@ -136,6 +159,23 @@ pub(super) fn execute(
         info!("Speculative query {race_id} won by {winner:?}, job {winner_id:?}");
         *job_id.lock() = winner_id;
         Ok(results)
+    }
+}
+
+/// Adds the winner's metrics to the query's. The query's total time covers the
+/// whole race, while the winner's only starts at its own submission.
+fn keep_winner_metrics(
+    query: &ExecutionPlanMetricsSet,
+    winner: &ExecutionPlanMetricsSet,
+    elapsed: Duration,
+) {
+    for metric in winner.clone_inner().iter() {
+        if let MetricValue::Gauge { name, gauge } = metric.value()
+            && name == "total_query_time_ms"
+        {
+            gauge.set(elapsed.as_millis() as usize);
+        }
+        query.register(Arc::clone(metric));
     }
 }
 
@@ -289,6 +329,22 @@ mod tests {
 
     const DELAY: Duration = Duration::from_millis(200);
     const TIMEOUT: Duration = Duration::from_millis(1000);
+
+    #[test]
+    fn the_query_reports_the_winners_metrics_and_the_time_of_the_whole_race() {
+        let gauge = |set: &ExecutionPlanMetricsSet, name: &'static str, value| {
+            MetricBuilder::new(set).gauge(name, 0).set(value)
+        };
+        let query = ExecutionPlanMetricsSet::new();
+        let winner = ExecutionPlanMetricsSet::new();
+        gauge(&winner, "job_execution_time_ms", 70);
+        gauge(&winner, "total_query_time_ms", 80);
+        keep_winner_metrics(&query, &winner, Duration::from_millis(280));
+
+        let total = |name| query.clone_inner().sum_by_name(name).unwrap().as_usize();
+        assert_eq!(total("job_execution_time_ms"), 70);
+        assert_eq!(total("total_query_time_ms"), 280);
+    }
 
     fn batch(value: i32) -> RecordBatch {
         let schema = Schema::new(vec![Field::new("v", DataType::Int32, false)]);

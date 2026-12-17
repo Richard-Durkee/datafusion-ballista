@@ -1323,6 +1323,43 @@ mod test {
         Ok(())
     }
 
+    /// A client can cancel a job while it is being planned. It then fails as
+    /// cancelled, and cannot be submitted once its planning ends.
+    #[tokio::test]
+    async fn a_job_cancelled_while_it_is_planned_never_runs() -> Result<()> {
+        let scheduler = pull_scheduler(4).await?;
+        let state = &scheduler.state;
+        let job_id = JobId::from("planning");
+        state
+            .task_manager
+            .queue_job(&job_id, "", timestamp_millis())?;
+
+        scheduler.cancel_job(job_id.clone()).await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.task_manager.pending_job_number() > 0 {
+            assert!(std::time::Instant::now() < deadline, "still queued");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let status = state.task_manager.get_job_status(&job_id).await?;
+        let Some(job_status::Status::Failed(failed)) = status.and_then(|s| s.status)
+        else {
+            panic!("the job should have failed");
+        };
+        assert_eq!(failed.error, "Cancelled");
+
+        let ctx = state
+            .session_manager
+            .create_or_update_session("session", &SessionConfig::new_with_ballista())
+            .await?;
+        let plan = super::SubmitPlan::Logical(aggregation_logical_plan(2));
+        let submitted = state
+            .submit_job(&job_id, "", ctx, &plan, timestamp_millis(), None)
+            .await;
+        assert!(submitted.is_err());
+        assert_eq!(state.task_manager.running_job_number(), 0);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deterministic_launch_rejection_fails_job() -> Result<()> {
         // A launcher that always rejects with gRPC InvalidArgument (an executor that

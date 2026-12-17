@@ -555,18 +555,6 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         Arc::new(ret)
     }
 
-    /// Returns the running jobs whose tasks go to any free vcore: all but the
-    /// speculative single-task jobs, which
-    /// [`SchedulerState::bind_speculative_jobs`](crate::state::SchedulerState)
-    /// places.
-    pub(crate) fn get_schedulable_job_cache(&self) -> Arc<HashMap<JobId, JobInfoCache>> {
-        let mut jobs = self.get_running_job_cache();
-        if jobs.values().any(|job| job.speculation.is_single_task()) {
-            Arc::make_mut(&mut jobs).retain(|_, job| !job.speculation.is_single_task());
-        }
-        jobs
-    }
-
     /// Get a list of jobs from the active cache only (running and queued jobs).
     ///
     /// Unlike [`Self::get_all_jobs`], this does not include completed or failed jobs

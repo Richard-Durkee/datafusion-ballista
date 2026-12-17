@@ -23,6 +23,7 @@ use crate::state::execution_graph::TaskDescription;
 use crate::state::executor_manager::ExecutorManager;
 use crate::state::pipelined_graph::{PlacementDecision, plan_placement};
 use crate::state::session_manager::SessionManager;
+use crate::state::speculative::without_single_task_jobs;
 use crate::state::task_manager::{TaskLauncher, TaskManager};
 use ballista_core::config::{BALLISTA_EXECUTION_MODE, ExecutionMode};
 use ballista_core::error::{BallistaError, Result};
@@ -244,13 +245,15 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
         // Pipelined jobs go first: each needs all of its vcores at once, and
         // stage-by-stage binding would otherwise take them piecemeal.
         let mut schedulable_tasks = self.bind_pipelined_jobs(&sender).await?;
+        let running_jobs = self.task_manager.get_running_job_cache();
         schedulable_tasks.extend(
             self.executor_manager
-                .bind_schedulable_tasks(self.task_manager.get_schedulable_job_cache())
+                .bind_schedulable_tasks(without_single_task_jobs(&running_jobs))
                 .await?,
         );
         // Speculative jobs only get what is left.
-        schedulable_tasks.extend(self.bind_speculative_jobs(&sender).await?);
+        schedulable_tasks
+            .extend(self.bind_speculative_jobs(&running_jobs, &sender).await);
         if schedulable_tasks.is_empty() {
             debug!("No schedulable tasks found to be launched");
             return Ok(());

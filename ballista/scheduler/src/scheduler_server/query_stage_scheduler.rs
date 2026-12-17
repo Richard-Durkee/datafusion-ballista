@@ -719,14 +719,27 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         self.metrics_collector.record_cancelled(&job_id);
 
         info!("Job cancelled: [{job_id}]");
-        if let Err(e) = self.abort_job(&job_id, "Cancelled".to_owned()).await {
+        let task_manager = &self.state.task_manager;
+        let active = task_manager.get_active_execution_graph(&job_id).is_some();
+        if active && let Err(e) = self.abort_job(&job_id, "Cancelled".to_owned()).await {
             error!("Fail to cancel job {job_id} due to {e:?}");
         }
         // A held job was never submitted, so `abort_job` cannot end it.
         self.state
             .on_job_terminal(&job_id, JobEnd::Cancelled, &event_sender)
             .await;
-        self.state.clean_up_failed_job(job_id);
+        // A job still being planned leaves the queue here, and is refused when
+        // its planning ends and it is no longer queued.
+        let planning = !active
+            && task_manager
+                .fail_unscheduled_job(&job_id, "Cancelled".to_owned())
+                .await
+                .is_ok();
+        // The client may still be reading the results of a job that had already
+        // ended.
+        if active || planning {
+            self.state.clean_up_failed_job(job_id);
+        }
         self.revive_after_abort(&event_sender).await
     }
 
