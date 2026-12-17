@@ -39,6 +39,8 @@ use ballista_core::execution_plans::ShuffleWriter;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::protobuf::{AvailableVcores, job_status::Status};
 use datafusion::config::{ConfigOptions, OptimizerOptions};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::LogicalPlan;
@@ -48,6 +50,7 @@ use datafusion::prelude::SessionConfig;
 use datafusion_proto::logical_plan::AsLogicalPlan;
 use datafusion_proto::physical_plan::AsExecutionPlan;
 use log::{debug, error, info};
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,7 +124,48 @@ pub(crate) async fn create_single_task_plan(
     optimizer.hash_join_single_partition_threshold_rows =
         defaults.hash_join_single_partition_threshold_rows;
     let plan = state.create_physical_plan(logical_plan).await?;
+    if let Some(limit) = state
+        .config()
+        .ballista_config()
+        .speculative_max_input_bytes()
+    {
+        let bytes = input_file_bytes(&plan);
+        if bytes > limit {
+            return Err(BallistaError::General(format!(
+                "the query reads {bytes} bytes of files, more than the \
+                 {limit} a single-executor run may read"
+            )));
+        }
+    }
     Ok(Arc::new(CoalescePartitionsExec::new(plan)))
+}
+
+/// Total size of the files `plan` scans. A file split into byte ranges counts
+/// each range once. Whole ranges count even when only some of their columns or
+/// row groups are read.
+fn input_file_bytes(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    let own = plan
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|exec| {
+            let source: &dyn Any = exec.data_source().as_ref();
+            source.downcast_ref::<FileScanConfig>().map(|config| {
+                config
+                    .file_groups
+                    .iter()
+                    .flat_map(|group| group.files())
+                    .map(|file| match &file.range {
+                        Some(range) => (range.end - range.start).max(0) as u64,
+                        None => file.object_meta.size,
+                    })
+                    .sum::<u64>()
+            })
+        })
+        .unwrap_or(0);
+    own + plan
+        .children()
+        .into_iter()
+        .map(input_file_bytes)
+        .sum::<u64>()
 }
 
 /// Keeps the whole plan in one stage.
@@ -580,5 +624,42 @@ mod tests {
         let jobs = scheduler.pass().await;
         assert_eq!(jobs, [placed("other", "executor-0")]);
         assert_eq!(scheduler.cancelled(), ["single"]);
+    }
+
+    #[test]
+    fn input_bytes_count_every_scanned_file_once() {
+        use crate::test_utils::scan_with_file_groups;
+        use datafusion::physical_plan::union::UnionExec;
+
+        let scan = scan_with_file_groups(3);
+        assert_eq!(input_file_bytes(&scan), 300);
+        let union = UnionExec::try_new(vec![scan, scan_with_file_groups(2)]).unwrap();
+        assert_eq!(input_file_bytes(&union), 500);
+    }
+
+    #[test]
+    fn a_file_split_into_ranges_counts_once() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let range = |start, end| {
+            FileGroup::new(vec![
+                PartitionedFile::new("big.parquet", 1000).with_range(start, end),
+            ])
+        };
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(schema)),
+        )
+        .with_file_group(range(0, 400))
+        .with_file_group(range(400, 1000))
+        .build();
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+        assert_eq!(input_file_bytes(&scan), 1000);
     }
 }

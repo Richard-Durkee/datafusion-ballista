@@ -269,6 +269,11 @@ pub const BALLISTA_SPECULATIVE_TIMEOUT_MS: &str =
 /// run takes, and with them its share of that executor's memory.
 pub const BALLISTA_SPECULATIVE_VCORES: &str = "ballista.execution.speculative.vcores";
 
+/// Configuration key for the most bytes of input files the single-executor run
+/// may read. Larger queries only run distributed.
+pub const BALLISTA_SPECULATIVE_MAX_INPUT_BYTES: &str =
+    "ballista.execution.speculative.max_input_bytes";
+
 /// Configuration key linking the two jobs of one race. Set by the client on
 /// both submissions, never by users.
 pub const BALLISTA_SPECULATIVE_RACE_ID: &str = "ballista.execution.speculative.race_id";
@@ -739,6 +744,15 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                 .to_string(),
             DataType::UInt64,
             Some(4.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_MAX_INPUT_BYTES.to_string(),
+            "The most bytes of input files the single-executor run of a \
+             speculative query may read, counting whole files. A query that \
+             reads more only runs distributed. 0 means no limit."
+                .to_string(),
+            DataType::UInt64,
+            Some((512 * 1024 * 1024).to_string()),
         ),
         ConfigEntry::new(
             BALLISTA_SPECULATIVE_RACE_ID.to_string(),
@@ -1279,6 +1293,13 @@ impl BallistaConfig {
     /// Returns how many vcores the single-executor run takes, at least one.
     pub fn speculative_vcores(&self) -> usize {
         self.get_usize_setting(BALLISTA_SPECULATIVE_VCORES).max(1)
+    }
+
+    /// Returns the most bytes of input files the single-executor run may read,
+    /// or `None` for no limit.
+    pub fn speculative_max_input_bytes(&self) -> Option<u64> {
+        Some(self.get_usize_setting(BALLISTA_SPECULATIVE_MAX_INPUT_BYTES) as u64)
+            .filter(|&bytes| bytes > 0)
     }
 
     /// Returns the id shared by the two jobs of a race, or `None` for a job

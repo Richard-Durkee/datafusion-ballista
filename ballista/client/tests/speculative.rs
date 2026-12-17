@@ -31,8 +31,8 @@ mod speculative {
     use ballista::prelude::SessionContextExt;
     use ballista_core::config::{
         BALLISTA_SPECULATIVE_DELAY_MS, BALLISTA_SPECULATIVE_ENABLED,
-        BALLISTA_SPECULATIVE_TIMEOUT_MS, BALLISTA_SPECULATIVE_VCORES,
-        BALLISTA_STANDALONE_TASK_SCHEDULING_POLICY,
+        BALLISTA_SPECULATIVE_MAX_INPUT_BYTES, BALLISTA_SPECULATIVE_TIMEOUT_MS,
+        BALLISTA_SPECULATIVE_VCORES, BALLISTA_STANDALONE_TASK_SCHEDULING_POLICY,
     };
     use ballista_core::execution_plans::DistributedQueryExec;
     use ballista_core::utils::default_session_builder;
@@ -129,6 +129,18 @@ mod speculative {
     async fn the_distributed_job_answers_when_no_executor_has_room() {
         let dir = orders_customers_dir();
         let ctx = context(dir.path(), &[(BALLISTA_SPECULATIVE_VCORES, "5")]).await;
+        let start = Instant::now();
+        check_queries(&ctx, dir.path(), DISTRIBUTED).await;
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
+
+    /// The distributed job also starts right away when the query reads more
+    /// than the single-executor run may.
+    #[tokio::test]
+    async fn the_distributed_job_answers_queries_over_the_input_limit() {
+        let dir = orders_customers_dir();
+        let limit = (BALLISTA_SPECULATIVE_MAX_INPUT_BYTES, "1");
+        let ctx = context(dir.path(), &[limit]).await;
         let start = Instant::now();
         check_queries(&ctx, dir.path(), DISTRIBUTED).await;
         assert!(start.elapsed() < Duration::from_secs(60));
