@@ -1323,10 +1323,9 @@ mod test {
         Ok(())
     }
 
-    /// A client can cancel a job while it is being planned. It then fails as
-    /// cancelled, and cannot be submitted once its planning ends.
+    /// A cancelled job leaves the queue, so it is refused when its planning ends.
     #[tokio::test]
-    async fn a_job_cancelled_while_it_is_planned_never_runs() -> Result<()> {
+    async fn a_job_cancelled_while_queued_cannot_be_submitted() -> Result<()> {
         let scheduler = pull_scheduler(4).await?;
         let state = &scheduler.state;
         let job_id = JobId::from("planning");

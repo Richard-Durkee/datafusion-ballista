@@ -85,7 +85,7 @@ pub(crate) struct QueryStageScheduler<
     no_executor_check_pending: Arc<AtomicBool>,
     planning_jobs: DashMap<JobId, PlanningJob>,
     /// Queued jobs cancelled before their `JobQueued` event: queries released
-    /// from waiting on a cache.
+    /// from waiting on a cache. That event or `JobPlanningFailed` follows.
     cancelled_before_planning: DashSet<JobId>,
     /// Tees scheduler events into a durable per-job event log. `None` unless
     /// `event_log_dir` is configured.
@@ -185,6 +185,22 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         self.planning_jobs
             .remove(job_id)
             .is_some_and(|(_, job)| job.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// Whether the job was cancelled before its planning began. The cache reads
+    /// it may have recorded since then are dropped.
+    async fn was_cancelled_early(
+        &self,
+        job_id: &JobId,
+        event_sender: &EventSender<QueryStageSchedulerEvent>,
+    ) -> bool {
+        if self.cancelled_before_planning.remove(job_id).is_none() {
+            return false;
+        }
+        self.state
+            .on_job_terminal(job_id, JobEnd::Cancelled, event_sender)
+            .await;
+        true
     }
 
     /// Offers the vcores an aborted job gave back to the jobs waiting for
@@ -308,7 +324,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
                     subscriber,
                     admission,
                     event_sender,
-                );
+                )
+                .await;
             }
             QueryStageSchedulerEvent::JobSubmitted {
                 job_id,
@@ -533,7 +550,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
     /// Marks the job as queued and plans it on a background task, which
     /// posts `JobSubmitted` or `JobPlanningFailed` when planning is done.
     #[allow(clippy::too_many_arguments)]
-    fn on_job_queued(
+    async fn on_job_queued(
         &self,
         job_id: JobId,
         job_name: String,
@@ -551,7 +568,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
             subscriber: subscriber.clone(),
             cancelled: Arc::clone(&cancelled),
         };
-        if self.cancelled_before_planning.remove(&job_id).is_some() {
+        if self.was_cancelled_early(&job_id, &event_sender).await {
             info!("Not planning job {job_id}: it was cancelled");
             planning.cancel(&job_id);
             return;
@@ -691,7 +708,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         event_sender: EventSender<QueryStageSchedulerEvent>,
     ) {
         // The cancellation has already ended the job.
-        if self.finish_planning(&job_id) {
+        if self.finish_planning(&job_id)
+            || self.was_cancelled_early(&job_id, &event_sender).await
+        {
             debug!("Planning of cancelled job {job_id} ended: {fail_message}");
             return;
         }

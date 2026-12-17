@@ -1564,6 +1564,75 @@ mod tests {
         assert!(removed.await.unwrap());
     }
 
+    /// A query released from waiting on a cache can be cancelled before the
+    /// event that queues it, or fails it, arrives. It is told once, counts as
+    /// cancelled only, and leaves no cache reads behind.
+    #[tokio::test]
+    async fn a_released_job_cancelled_before_it_is_queued_leaves_nothing_behind() {
+        let (test, metrics) = scheduler_test(None).await;
+        let state = &test.scheduler.state;
+        let (tx, mut statuses) = tokio::sync::mpsc::channel(4);
+        for (id, queued) in [("queued", true), ("failed", false)] {
+            let job_id = JobId::new(id);
+            state.task_manager.queue_job(&job_id, "", 0).unwrap();
+            test.cancel(&job_id).await.unwrap();
+            let cancelled = crate::test_utils::await_condition(
+                Duration::from_millis(5),
+                100,
+                || async { Ok(!metrics.job_events(&job_id).is_empty()) },
+            );
+            assert!(cancelled.await.unwrap());
+
+            let read = ResolvedRead {
+                key: CacheKey::new("session", "c1"),
+                materializing_job: JobId::new("build"),
+                input_id: EXTERNAL_STAGE_ID_BASE,
+                cache: None,
+                written: Arc::new(Schema::empty()),
+            };
+            let reads = JobReads {
+                queued_at: 0,
+                reads: vec![read],
+                session_closed: false,
+            };
+            state.cache_linker.record_reads(&job_id, reads);
+            let event = if queued {
+                QueryStageSchedulerEvent::JobQueued {
+                    job_id: job_id.clone(),
+                    job_name: String::new(),
+                    session_ctx: test.ctx().await.unwrap(),
+                    plan: Box::new(SubmitPlan::Logical(aggregation_logical_plan(2))),
+                    queued_at: 0,
+                    subscriber: Some(tx.clone()),
+                    admission: test.scheduler.admit().unwrap(),
+                }
+            } else {
+                QueryStageSchedulerEvent::JobPlanningFailed {
+                    job_id: job_id.clone(),
+                    fail_message: "the cache could not be built".to_owned(),
+                    queued_at: 0,
+                    failed_at: 0,
+                }
+            };
+            test.post_scheduler_event(event).await.unwrap();
+            let forgotten = crate::test_utils::await_condition(
+                Duration::from_millis(5),
+                100,
+                || async { Ok(state.cache_linker.reads_of(&job_id).is_none()) },
+            );
+            assert!(forgotten.await.unwrap(), "{id}");
+            let events = metrics.job_events(&job_id);
+            assert!(
+                matches!(events.as_slice(), [MetricEvent::Cancelled(_)]),
+                "{id}: {} events",
+                events.len()
+            );
+        }
+        let told = statuses.try_recv().unwrap();
+        assert_eq!(failure(&told), "Cancelled");
+        assert!(statuses.try_recv().is_err());
+    }
+
     fn failure(status: &JobStatus) -> String {
         match &status.status {
             Some(Status::Failed(failed)) => failed.error.clone(),
