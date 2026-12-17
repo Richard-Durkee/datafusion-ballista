@@ -183,7 +183,7 @@ impl JobInfoCache {
     /// Creates a new `JobInfoCache` from an execution graph.
     pub fn new(graph: ExecutionGraphBox) -> Self {
         let status = graph.status().status.clone();
-        let speculation = Speculation::of(&graph.session_config());
+        let speculation = Speculation::of(graph.as_ref());
 
         Self {
             execution_graph: Arc::new(RwLock::new(graph)),

@@ -46,7 +46,6 @@ use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::prelude::SessionConfig;
 use datafusion_proto::logical_plan::AsLogicalPlan;
 use datafusion_proto::physical_plan::AsExecutionPlan;
 use log::{debug, error, info};
@@ -62,19 +61,30 @@ pub(crate) struct Speculation {
     race_id: Option<String>,
     /// Vcores the job's only task takes, if this is the single-task job.
     single_task_vcores: Option<u32>,
+    /// Whether the single-task job reads more bytes of files than
+    /// `ballista.execution.speculative.max_input_bytes` allows.
+    over_input_limit: bool,
     /// Set once the job's cancellation has been posted. Several passes can run
     /// before that event is handled.
     cancelled: Arc<AtomicBool>,
 }
 
 impl Speculation {
-    pub(crate) fn of(config: &SessionConfig) -> Self {
-        let config = config.ballista_config();
+    pub(crate) fn of(graph: &dyn ExecutionGraph) -> Self {
+        let config = graph.session_config().ballista_config();
+        let single_task = config.speculative_single_task();
+        let over_input_limit = single_task
+            && config.speculative_max_input_bytes().is_some_and(|limit| {
+                let stages = graph.stages().values();
+                stages
+                    .map(|stage| input_file_bytes(stage.plan()))
+                    .sum::<u64>()
+                    > limit
+            });
         Self {
             race_id: config.speculative_race_id(),
-            single_task_vcores: config
-                .speculative_single_task()
-                .then(|| config.speculative_vcores() as u32),
+            single_task_vcores: single_task.then(|| config.speculative_vcores() as u32),
+            over_input_limit,
             cancelled: Arc::default(),
         }
     }
@@ -124,26 +134,13 @@ pub(crate) async fn create_single_task_plan(
     optimizer.hash_join_single_partition_threshold_rows =
         defaults.hash_join_single_partition_threshold_rows;
     let plan = state.create_physical_plan(logical_plan).await?;
-    if let Some(limit) = state
-        .config()
-        .ballista_config()
-        .speculative_max_input_bytes()
-    {
-        let bytes = input_file_bytes(&plan);
-        if bytes > limit {
-            return Err(BallistaError::General(format!(
-                "the query reads {bytes} bytes of files, more than the \
-                 {limit} a single-executor run may read"
-            )));
-        }
-    }
     Ok(Arc::new(CoalescePartitionsExec::new(plan)))
 }
 
 /// Total size of the files `plan` scans. A file split into byte ranges counts
 /// each range once. Whole ranges count even when only some of their columns or
 /// row groups are read.
-fn input_file_bytes(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+fn input_file_bytes(plan: &dyn ExecutionPlan) -> u64 {
     let own = plan
         .downcast_ref::<DataSourceExec>()
         .and_then(|exec| {
@@ -164,7 +161,7 @@ fn input_file_bytes(plan: &Arc<dyn ExecutionPlan>) -> u64 {
     own + plan
         .children()
         .into_iter()
-        .map(input_file_bytes)
+        .map(|child| input_file_bytes(child.as_ref()))
         .sum::<u64>()
 }
 
@@ -287,6 +284,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
             if job.speculation.is_cancelled() {
                 continue;
             }
+            if job.speculation.over_input_limit {
+                info!("Cancelling speculative job {job_id}: it reads too many bytes");
+                job.speculation.cancel(job_id, sender).await;
+                continue;
+            }
             let slot = if outranked(job) {
                 None
             } else {
@@ -372,6 +374,7 @@ mod tests {
         BALLISTA_SPECULATIVE_SINGLE_TASK, BALLISTA_SPECULATIVE_VCORES,
     };
     use ballista_core::serde::BallistaCodec;
+    use datafusion::prelude::SessionConfig;
     use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
     use tokio::sync::mpsc::Receiver;
 
@@ -627,14 +630,14 @@ mod tests {
     }
 
     #[test]
-    fn input_bytes_count_every_scanned_file_once() {
+    fn input_bytes_sum_over_every_scan() {
         use crate::test_utils::scan_with_file_groups;
         use datafusion::physical_plan::union::UnionExec;
 
         let scan = scan_with_file_groups(3);
-        assert_eq!(input_file_bytes(&scan), 300);
+        assert_eq!(input_file_bytes(scan.as_ref()), 300);
         let union = UnionExec::try_new(vec![scan, scan_with_file_groups(2)]).unwrap();
-        assert_eq!(input_file_bytes(&union), 500);
+        assert_eq!(input_file_bytes(union.as_ref()), 500);
     }
 
     #[test]
@@ -660,6 +663,6 @@ mod tests {
         .with_file_group(range(400, 1000))
         .build();
         let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
-        assert_eq!(input_file_bytes(&scan), 1000);
+        assert_eq!(input_file_bytes(scan.as_ref()), 1000);
     }
 }
