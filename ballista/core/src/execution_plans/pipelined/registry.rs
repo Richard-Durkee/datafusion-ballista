@@ -41,9 +41,10 @@
 //! # Memory
 //!
 //! Every batch an output holds is charged to the producer task's memory
-//! pool, by the bytes of its own slice of each column (see
-//! [`batch_memory_size`]). A queued batch is charged when it is queued and
-//! released when a consumer takes it, or when the queue is dropped unread.
+//! pool. A queued batch is charged by the bytes of its own slice of each
+//! column (see [`batch_memory_size`]) when it is queued, and released when a
+//! consumer takes it, or when the queue is dropped unread. A broadcast output
+//! keeps all its batches, so it is charged for each buffer they hold, once.
 //!
 //! The charge never fails a query. Exchange memory cannot be spilled, and a
 //! pool that refuses it may only be full of a sort or aggregate that would
@@ -65,9 +66,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{
+    Array, AsArray, GenericByteViewArray, GenericListArray, OffsetSizeTrait,
+};
+use datafusion::arrow::buffer::Buffer;
+use datafusion::arrow::datatypes::{ArrowNativeType, ByteViewType, DataType, SchemaRef};
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -733,22 +739,79 @@ fn queue_stream(
     })
 }
 
-/// The memory `batch` is charged for: the bytes of its own slice of each
-/// column. A zero-copy slice shares its parent's buffers, so charging whole
-/// buffers would charge each slice of a large batch for all of it, as when a
-/// final aggregate emits one batch in `batch_size` slices. Falls back to the
-/// whole buffers for a column whose slice size cannot be computed.
+/// The memory `batch` is charged for while it is queued: the bytes of its own
+/// slice of each column. A zero-copy slice shares its parent's buffers, so
+/// charging whole buffers would charge each slice of a large batch for all of
+/// it, as when a final aggregate emits one batch in `batch_size` slices. The
+/// values of a dictionary are charged whole.
 pub(crate) fn batch_memory_size(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()
-        .map(|column| {
-            column
-                .to_data()
-                .get_slice_memory_size()
-                .unwrap_or_else(|_| column.get_array_memory_size())
-        })
+        .map(|column| slice_memory_size(column.as_ref()))
         .sum()
+}
+
+/// The bytes of `array`'s own slice of its buffers.
+///
+/// `ArrayData::get_slice_memory_size` counts the whole child of a list and
+/// every data buffer of a view array however little of them a slice refers
+/// to, so those types, and the structs, lists and maps that can hold them, are
+/// sized here. Other types fall back to it.
+fn slice_memory_size(array: &dyn Array) -> usize {
+    fn list_size<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> usize {
+        let offsets = list.value_offsets();
+        let start = offsets[0].as_usize();
+        let end = offsets[list.len()].as_usize();
+        size_of_val(offsets)
+            + slice_memory_size(list.values().slice(start, end - start).as_ref())
+    }
+
+    /// Views can repeat a value, so their lengths can add up to more than the
+    /// buffers that hold the values. Concatenated arrays can list a buffer
+    /// more than once.
+    fn view_size<T: ByteViewType>(array: &GenericByteViewArray<T>) -> usize {
+        let mut seen = HashSet::new();
+        let buffers: usize = array
+            .data_buffers()
+            .iter()
+            .filter(|buffer| seen.insert(buffer.data_ptr()))
+            .map(Buffer::capacity)
+            .sum();
+        size_of_val(&array.views()[..]) + array.total_buffer_bytes_used().min(buffers)
+    }
+
+    let nulls = array.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+    match array.data_type() {
+        DataType::List(_) => nulls + list_size(array.as_list::<i32>()),
+        DataType::LargeList(_) => nulls + list_size(array.as_list::<i64>()),
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let start = offsets[0].as_usize();
+            let end = offsets[map.len()].as_usize();
+            nulls
+                + size_of_val(offsets)
+                + slice_memory_size(&map.entries().slice(start, end - start))
+        }
+        DataType::FixedSizeList(_, _) => {
+            nulls + slice_memory_size(array.as_fixed_size_list().values().as_ref())
+        }
+        DataType::Struct(_) => {
+            let columns = array.as_struct().columns();
+            nulls
+                + columns
+                    .iter()
+                    .map(|column| slice_memory_size(column.as_ref()))
+                    .sum::<usize>()
+        }
+        DataType::Utf8View => nulls + view_size(array.as_string_view()),
+        DataType::BinaryView => nulls + view_size(array.as_binary_view()),
+        _ => array
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| array.get_array_memory_size()),
+    }
 }
 
 /// A broadcast output partition: every batch the producer wrote, kept for
@@ -763,6 +826,8 @@ pub(crate) struct ReplayBuffer {
 #[derive(Default)]
 struct ReplayState {
     batches: Vec<RecordBatch>,
+    /// Counts each buffer of `batches` once, however many of them share it.
+    memory: RecordBatchMemoryCounter,
     /// `None` while the producer is still writing.
     end: Option<ReplayEnd>,
 }
@@ -789,8 +854,10 @@ impl ReplayBuffer {
     /// any back, so it overcommits and leaves the pool's spilling consumers
     /// to make room.
     fn push(&self, batch: RecordBatch) {
-        self.reservation.grow(batch_memory_size(&batch));
-        self.state.send_modify(|state| state.batches.push(batch));
+        self.state.send_modify(|state| {
+            self.reservation.grow(state.memory.count_batch(&batch));
+            state.batches.push(batch);
+        });
     }
 
     fn end(&self, end: ReplayEnd) {
@@ -860,7 +927,14 @@ fn replay_stream(
 mod tests {
     use super::*;
     use crate::execution_plans::test_util::{int32_batch, int32_schema};
-    use datafusion::arrow::array::Int32Array;
+    use datafusion::arrow::array::{
+        ArrayRef, FixedSizeListBuilder, Int32Array, Int32Builder, LargeListBuilder,
+        ListBuilder, MapBuilder, StringViewBuilder, StructArray,
+    };
+    use datafusion::arrow::array::{StringViewArray, UInt32Array};
+    use datafusion::arrow::compute::{concat, take};
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::common::utils::memory::get_record_batch_memory_size;
     use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
@@ -1429,6 +1503,97 @@ mod tests {
         for slice in &slices {
             assert!(broadcast[0].send(slice.clone()).await.unwrap());
         }
-        assert_eq!(pool.reserved(), 8000);
+        assert_eq!(
+            pool.reserved(),
+            4000 + get_record_batch_memory_size(&parent)
+        );
+    }
+
+    /// One column of each type whose slices keep more of the parent's buffers
+    /// than they refer to. 1000 rows, each holding ten distinct values.
+    fn nested_batches() -> Vec<RecordBatch> {
+        let mut list = ListBuilder::new(Int32Builder::new());
+        let mut large = LargeListBuilder::new(Int32Builder::new());
+        let mut map = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        let mut fixed = FixedSizeListBuilder::new(Int32Builder::new(), 10);
+        let mut view = StringViewBuilder::new();
+        for row in 0..1000 {
+            for value in row * 10..row * 10 + 10 {
+                list.values().append_value(value);
+                large.values().append_value(value);
+                map.keys().append_value(value);
+                map.values().append_value(value);
+                fixed.values().append_value(value);
+            }
+            list.append(true);
+            large.append(true);
+            map.append(true).unwrap();
+            fixed.append(true);
+            view.append_value(format!("a value too long to inline {row:04}"));
+        }
+        let list: ArrayRef = Arc::new(list.finish());
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("l", list.data_type().clone(), true)),
+            list.clone(),
+        )]);
+        let columns: Vec<ArrayRef> = vec![
+            list,
+            Arc::new(large.finish()),
+            Arc::new(map.finish()),
+            Arc::new(fixed.finish()),
+            Arc::new(view.finish()),
+            Arc::new(nested),
+        ];
+        columns
+            .into_iter()
+            .map(|column| RecordBatch::try_from_iter([("c", column)]).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn slices_of_nested_and_view_columns_are_charged_for_their_slice() {
+        for batch in nested_batches() {
+            let name = batch.column(0).data_type().to_string();
+            let whole = batch_memory_size(&batch);
+            let slices: usize = (0..100)
+                .map(|i| batch_memory_size(&batch.slice(i * 10, 10)))
+                .sum();
+            assert!(slices >= whole, "{name}: {slices} < {whole}");
+            // Each slice adds at most one offset and a byte of each bitmap.
+            assert!(slices <= whole + 100 * 16, "{name}: {slices} vs {whole}");
+        }
+    }
+
+    /// A join repeats a build row for each probe row it matches, and all the
+    /// repeats are views of the same bytes.
+    #[test]
+    fn repeated_views_are_charged_for_the_bytes_they_share() {
+        let value = "x".repeat(10_000);
+        let view = StringViewArray::from(vec![value.as_str(); 1]);
+        let repeated = take(&view, &UInt32Array::from(vec![0; 8192]), None).unwrap();
+        let pieces = vec![repeated.as_ref(); 10];
+        for column in [repeated.clone(), concat(&pieces).unwrap()] {
+            let batch = RecordBatch::try_from_iter([("c", column)]).unwrap();
+            let held = get_record_batch_memory_size(&batch);
+            assert!(batch_memory_size(&batch) <= held, "{held}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_output_of_slices_is_charged_for_the_parent_once() {
+        for batch in nested_batches() {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+            let (_outputs, sinks) =
+                producer_outputs([0], true, limits(1, usize::MAX, WAIT), &pool);
+            for i in 0..100 {
+                assert!(sinks[0].send(batch.slice(i * 10, 10)).await.unwrap());
+            }
+            assert_eq!(
+                pool.reserved(),
+                get_record_batch_memory_size(&batch),
+                "{}",
+                batch.column(0).data_type()
+            );
+        }
     }
 }

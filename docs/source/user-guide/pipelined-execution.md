@@ -142,12 +142,13 @@ does not work.
   the build side of a broadcast join until the job ends. A producer whose
   queues hold `ballista.pipelined.queue_budget_bytes`, or that finds the pool
   full, waits for its consumers to read. Exchange memory cannot be spilled,
-  so it never fails a job: what it cannot wait for, such as a broadcast build
-  side or the first batch of an empty queue, is charged past the pool's
-  limit, and sorts and aggregates sharing the pool spill sooner to make room.
-  Operators that cannot spill, such as the build side of a hash join, can
-  fail with a resources exhausted error sooner than before, since exchange
-  memory now counts against the same pool.
+  so the exchange itself never fails a job: what it cannot wait for, such as a
+  broadcast build side or the first batch of an empty queue, is charged past
+  the pool's limit, and sorts and aggregates sharing the pool spill sooner to
+  make room. Other operators can fail with a resources exhausted error sooner
+  than before, since exchange memory now counts against the same pool. That
+  includes the build side of a hash join, which cannot spill, and a sort that
+  has nothing left to spill.
 
 ## Queries over a cached DataFrame
 
