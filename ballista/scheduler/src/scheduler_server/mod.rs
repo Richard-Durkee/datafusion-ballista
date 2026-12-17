@@ -717,7 +717,7 @@ mod test {
         ExplodingTableProvider, MetricEventKind, RejectingTaskLauncher, SchedulerTest,
         TaskRunner, TestMetricsCollector, aggregation_logical_plan, assert_event,
         assert_job_failed, assert_job_successful, assert_no_event, assert_subscriber_saw,
-        execution_failure, failing_task_runner, mock_completed_task,
+        await_condition, execution_failure, failing_task_runner, mock_completed_task,
         static_session_config, test_cluster_context, test_scheduler_server,
         test_scheduler_server_uninit,
     };
@@ -1233,6 +1233,48 @@ mod test {
             &job_id,
             &metrics_collector,
             false,
+        );
+
+        Ok(())
+    }
+
+    // A job that fails planning is removed from the job state after the
+    // finished job clean-up interval, like jobs that fail while running.
+    #[tokio::test]
+    async fn a_job_that_fails_planning_is_cleaned_up() -> Result<()> {
+        let metrics_collector = Arc::new(TestMetricsCollector::default());
+        let mut test = SchedulerTest::new(
+            SchedulerConfig::default()
+                .with_scheduler_policy(TaskSchedulingPolicy::PushStaged)
+                .with_finished_job_state_clean_up_interval_seconds(1),
+            metrics_collector,
+            4,
+            1,
+            None,
+        )
+        .await?;
+
+        let ctx = test.ctx().await?;
+        ctx.register_table("explode", Arc::new(ExplodingTableProvider::Error))?;
+        let plan = ctx
+            .sql("SELECT * FROM explode")
+            .await?
+            .into_optimized_plan()?;
+
+        let (status, job_id) = test.run("", &plan).await?;
+        assert!(
+            matches!(status.status, Some(job_status::Status::Failed(_))),
+            "expected the job to fail planning, got {status:?}"
+        );
+
+        let (test, job_id) = (&test, &job_id);
+        let removed = await_condition(Duration::from_millis(100), 50, || async move {
+            Ok(test.job_status(job_id).await?.is_none())
+        })
+        .await?;
+        assert!(
+            removed,
+            "the failed job should be removed from the job state"
         );
 
         Ok(())
