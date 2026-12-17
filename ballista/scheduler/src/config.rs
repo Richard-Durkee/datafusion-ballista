@@ -192,6 +192,13 @@ pub struct Config {
         help = "If job is not able to be scheduled on submission, wait for this interval and resubmit. Default value of 0 indicates that job should not be resubmitted."
     )]
     pub job_resubmit_interval_ms: u64,
+    /// Allocated memory above which new jobs are refused.
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Refuse new jobs while the scheduler has more than this many bytes allocated. Running jobs are not affected. 0 means no limit."
+    )]
+    pub job_admission_memory_limit_bytes: usize,
     /// Grace period in seconds for executor termination.
     #[arg(
         long,
@@ -417,6 +424,10 @@ pub struct SchedulerConfig {
     pub no_executors_grace_period_seconds: u64,
     /// [ConfigProducer] override option
     pub override_config_producer: Option<ConfigProducer>,
+    /// New jobs are refused while the process has more than this many bytes
+    /// allocated, as read from [`Self::allocated_bytes_source`]. Jobs already
+    /// admitted go on. 0 means no limit.
+    pub job_admission_memory_limit_bytes: usize,
     /// Reads the bytes the process has allocated and not yet freed, such as
     /// [`ballista_core::alloc_accounting::current_balance`]. Only set it when
     /// the process's global allocator does that accounting.
@@ -520,6 +531,7 @@ impl Default for SchedulerConfig {
             // the executor heartbeat interval (see the field doc).
             no_executors_grace_period_seconds: 180,
             override_config_producer: None,
+            job_admission_memory_limit_bytes: 0,
             allocated_bytes_source: None,
             override_session_builder: None,
             override_logical_codec: None,
@@ -786,6 +798,13 @@ impl SchedulerConfig {
         self
     }
 
+    /// Sets the allocated bytes above which new jobs are refused. 0 means no
+    /// limit.
+    pub fn with_job_admission_memory_limit_bytes(mut self, limit: usize) -> Self {
+        self.job_admission_memory_limit_bytes = limit;
+        self
+    }
+
     /// Sets where the bytes allocated by the process are read from.
     pub fn with_allocated_bytes_source(
         mut self,
@@ -955,6 +974,7 @@ impl TryFrom<Config> for SchedulerConfig {
             override_config_producer: None,
             override_logical_codec: None,
             override_physical_codec: None,
+            job_admission_memory_limit_bytes: opt.job_admission_memory_limit_bytes,
             allocated_bytes_source: None,
             override_session_builder: None,
             override_create_grpc_client_endpoint: None,

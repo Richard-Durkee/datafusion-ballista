@@ -130,6 +130,15 @@ fn shutting_down() -> BallistaError {
     )))
 }
 
+/// The error for a new job at a scheduler over its memory limit: a
+/// `ResourceExhausted` status, so a client knows that a retry can succeed.
+fn out_of_memory_budget(allocated: usize, limit: usize) -> BallistaError {
+    BallistaError::GrpcError(Box::new(tonic::Status::resource_exhausted(format!(
+        "the scheduler has {allocated} bytes allocated, over its limit of {limit}, \
+         and is not accepting new jobs; retry later"
+    ))))
+}
+
 /// The main scheduler server that coordinates distributed query execution.
 ///
 /// The `SchedulerServer` is responsible for:
@@ -366,7 +375,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     }
 
     /// Admits a job submission, or refuses it if the scheduler is shutting
-    /// down. [`submit_plan`](Self::submit_plan) puts the [`Admission`] in the
+    /// down or has more memory allocated than
+    /// [`SchedulerConfig::job_admission_memory_limit_bytes`]. [`submit_plan`](Self::submit_plan) puts the [`Admission`] in the
     /// [`JobQueued`](QueryStageSchedulerEvent::JobQueued) event for the job, and
     /// it ends when the job is running or has failed to plan.
     ///
@@ -377,6 +387,19 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
         let admission = Admission::new(&self.state.admissions);
         if self.is_draining() {
             return Err(shutting_down());
+        }
+        let config = &self.state.config;
+        let limit = config.job_admission_memory_limit_bytes;
+        if limit > 0
+            && let Some(source) = &config.allocated_bytes_source
+        {
+            let allocated = source();
+            if allocated > limit {
+                log::warn!(
+                    "Refusing a job: {allocated} bytes allocated, over the limit of {limit}"
+                );
+                return Err(out_of_memory_budget(allocated, limit));
+            }
         }
         Ok(admission)
     }
@@ -687,7 +710,9 @@ pub fn timestamp_millis() -> u64 {
 
 #[cfg(test)]
 mod test {
+    use ballista_core::error::BallistaError;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use ballista_core::JobId;
@@ -1196,6 +1221,34 @@ mod test {
             .await
             .expect("must become idle once the submission is done");
         assert_eq!(scheduler.active_job_number(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submission_over_the_memory_limit_is_refused_until_memory_is_freed()
+    -> Result<()> {
+        let allocated = Arc::new(AtomicUsize::new(1000));
+        let source = Arc::clone(&allocated);
+        let scheduler = test_scheduler_server(
+            test_cluster_context(),
+            SchedulerConfig::default()
+                .with_job_admission_memory_limit_bytes(1000)
+                .with_allocated_bytes_source(move || source.load(Ordering::SeqCst)),
+        )
+        .await?;
+        let admission = scheduler.admit()?;
+
+        allocated.store(1001, Ordering::SeqCst);
+        let Err(BallistaError::GrpcError(status)) = scheduler.admit() else {
+            panic!("a job over the limit must be refused with a status")
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        // The job admitted earlier is still counted and the refused one is not.
+        assert_eq!(scheduler.active_job_number(), 1);
+        drop(admission);
+
+        allocated.store(500, Ordering::SeqCst);
+        assert!(scheduler.admit().is_ok());
         Ok(())
     }
 
