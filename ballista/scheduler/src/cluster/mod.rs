@@ -396,6 +396,10 @@ pub trait JobState: Send + Sync {
 
     /// Persists the current state of an owned job.
     ///
+    /// The graph of a job that has ended may come without its stages' shuffle
+    /// locations, which only running the job needs; see
+    /// [`ExecutionGraph::finished_copy`](crate::state::execution_graph::ExecutionGraph::finished_copy).
+    ///
     /// Implementations are responsible for applying any backend-specific retry policy.
     /// Callers must not assume that this operation is safe to retry.
     ///

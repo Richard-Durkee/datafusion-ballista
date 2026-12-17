@@ -408,6 +408,26 @@ impl ExchangeExec {
         exchange
     }
 
+    /// This exchange without its shuffle locations, for showing the plan of a
+    /// job that has ended. It still shows whether its stage was resolved.
+    pub(crate) fn without_locations(&self) -> Self {
+        let resolved = self.shuffle_created().then(Vec::new);
+        let mut exchange = Self::new_with_details(
+            self.input.clone(),
+            self.partitioning.clone(),
+            self.plan_id,
+            self.stage_id.clone(),
+            Arc::new(Mutex::new(resolved)),
+            self.column_statistics.clone(),
+            self.coalesce.clone(),
+            self.range_repartition_routing.clone(),
+            self.broadcast,
+            self.inactive_stage,
+        );
+        exchange.skew_join = self.skew_join.clone();
+        exchange
+    }
+
     /// Identifies the stage state this exchange shares with its other
     /// readers, for grouping exchanges by stage.
     pub(crate) fn stage_handle(&self) -> *const () {

@@ -38,9 +38,9 @@ use crate::cache::is_external_stage_id;
 use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
 use ballista_core::execution_plans::{
-    PipelinedShuffleWriterExec, RangeShuffleWriterExec, ShuffleReaderExec,
-    ShuffleWriterExec, SortShuffleWriterExec, TaskRuntimeStats, TaskWindowState,
-    UnresolvedShuffleExec,
+    PipelinedShuffleReaderExec, PipelinedShuffleWriterExec, RangeShuffleReaderExec,
+    RangeShuffleWriterExec, ShuffleReaderExec, ShuffleWriterExec, SortShuffleWriterExec,
+    TaskRuntimeStats, TaskWindowState, UnresolvedShuffleExec,
 };
 use ballista_core::hll::{HyperLogLog, HyperLogLogUnion};
 use ballista_core::serde::protobuf::failed_task::FailedReason;
@@ -53,6 +53,7 @@ use ballista_core::serde::scheduler::{PartitionLocation, TaskKey};
 use ballista_core::utils::collect_plan_metrics;
 
 use crate::display::DisplayableBallistaExecutionPlan;
+use crate::state::aqe::execution_plan::{AdaptiveDatafusionExec, ExchangeExec};
 use crate::state::execution_graph::{TaskDescription, create_task_info};
 
 /// A stage in the ExecutionGraph representing a set of tasks that can be executed concurrently.
@@ -155,6 +156,150 @@ impl ExecutionStage {
             ExecutionStage::UnResolved(_) | ExecutionStage::Resolved(_) => None,
         }
     }
+}
+
+impl ExecutionStage {
+    /// A copy of this stage for a job that has ended, without its shuffle
+    /// locations. It keeps what describes the stage: its plan, metrics and
+    /// task timings.
+    ///
+    /// The locations number map tasks times output partitions, and a stage
+    /// holds them in its inputs, in its plan's readers and in its tasks'
+    /// statuses.
+    pub(crate) fn finished_copy(&self) -> Self {
+        let inputs = HashMap::new();
+        match self {
+            Self::UnResolved(stage) => Self::UnResolved(UnresolvedStage {
+                stage_id: stage.stage_id,
+                stage_attempt_num: stage.stage_attempt_num,
+                output_links: stage.output_links.clone(),
+                // An unresolved stage shows which stages it waits for.
+                inputs: stage
+                    .inputs
+                    .iter()
+                    .map(|(id, input)| {
+                        let input = StageOutput {
+                            partition_locations: HashMap::new(),
+                            complete: input.complete,
+                        };
+                        (*id, input)
+                    })
+                    .collect(),
+                plan: plan_without_locations(&stage.plan),
+                last_attempt_failure_reasons: stage.last_attempt_failure_reasons.clone(),
+                session_config: stage.session_config.clone(),
+            }),
+            Self::Resolved(stage) => Self::Resolved(ResolvedStage {
+                stage_id: stage.stage_id,
+                stage_attempt_num: stage.stage_attempt_num,
+                partitions: stage.partitions,
+                output_links: stage.output_links.clone(),
+                inputs,
+                plan: plan_without_locations(&stage.plan),
+                last_attempt_failure_reasons: stage.last_attempt_failure_reasons.clone(),
+                session_config: stage.session_config.clone(),
+            }),
+            Self::Running(stage) => Self::Running(RunningStage {
+                stage_id: stage.stage_id,
+                stage_attempt_num: stage.stage_attempt_num,
+                stage_running_time: stage.stage_running_time,
+                partitions: stage.partitions,
+                output_links: stage.output_links.clone(),
+                inputs,
+                plan: plan_without_locations(&stage.plan),
+                pending: stage.pending.clone(),
+                task_infos: finished_task_infos(&stage.task_infos),
+                task_failure_numbers: stage.task_failure_numbers.clone(),
+                stage_metrics: stage.stage_metrics.clone(),
+                plan_metrics_len: stage.plan_metrics_len,
+                skipped_metrics_warned: stage.skipped_metrics_warned,
+                session_config: stage.session_config.clone(),
+                runtime_stats_reports: vec![],
+                window_state_reports: vec![],
+            }),
+            Self::Successful(stage) => Self::Successful(SuccessfulStage {
+                stage_id: stage.stage_id,
+                stage_attempt_num: stage.stage_attempt_num,
+                partitions: stage.partitions,
+                output_links: stage.output_links.clone(),
+                inputs,
+                plan: plan_without_locations(&stage.plan),
+                task_infos: finished_task_infos(&stage.task_infos),
+                stage_metrics: stage.stage_metrics.clone(),
+                session_config: stage.session_config.clone(),
+                output_column_stats: stage.output_column_stats.clone(),
+            }),
+            Self::Failed(stage) => Self::Failed(FailedStage {
+                stage_id: stage.stage_id,
+                stage_attempt_num: stage.stage_attempt_num,
+                partitions: stage.partitions,
+                output_links: stage.output_links.clone(),
+                plan: plan_without_locations(&stage.plan),
+                task_infos: finished_task_infos(&stage.task_infos),
+                stage_metrics: stage.stage_metrics.clone(),
+                error_message: stage.error_message.clone(),
+            }),
+        }
+    }
+}
+
+/// `plan` with every shuffle reader and adaptive exchange replaced by one
+/// without its shuffle locations. The plan displays as before but can no
+/// longer run.
+pub(crate) fn plan_without_locations(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    let stripped = Arc::clone(plan).transform_up(|node| {
+        let stripped: Arc<dyn ExecutionPlan> = if let Some(reader) =
+            node.downcast_ref::<ShuffleReaderExec>()
+        {
+            Arc::new(reader.without_locations())
+        } else if let Some(reader) = node.downcast_ref::<RangeShuffleReaderExec>() {
+            Arc::new(reader.without_locations())
+        } else if let Some(exchange) = node.downcast_ref::<ExchangeExec>() {
+            Arc::new(exchange.without_locations())
+        } else if let Some(root) = node.downcast_ref::<AdaptiveDatafusionExec>() {
+            Arc::new(root.without_locations())
+        } else if let Some(reader) = node.downcast_ref::<PipelinedShuffleReaderExec>() {
+            Arc::new(reader.without_locations())
+        } else {
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(stripped))
+    });
+    match stripped {
+        Ok(stripped) => stripped.data,
+        Err(error) => {
+            warn!("Keeping a finished plan's shuffle locations: {error}");
+            Arc::clone(plan)
+        }
+    }
+}
+
+/// `task_infos` with each successful task reduced to the executor it ran on.
+fn finished_task_infos(task_infos: &[TaskInfo]) -> Vec<TaskInfo> {
+    task_infos
+        .iter()
+        .map(|info| TaskInfo {
+            task_id: info.task_id,
+            scheduled_time: info.scheduled_time,
+            launch_time: info.launch_time,
+            start_exec_time: info.start_exec_time,
+            end_exec_time: info.end_exec_time,
+            finish_time: info.finish_time,
+            task_status: match &info.task_status {
+                task_status::Status::Successful(task) => {
+                    task_status::Status::Successful(SuccessfulTask {
+                        executor_id: task.executor_id.clone(),
+                        ..Default::default()
+                    })
+                }
+                status => status.clone(),
+            },
+            global_input_partition_ids: info.global_input_partition_ids.clone(),
+            vcores_consumed: info.vcores_consumed,
+        })
+        .collect()
 }
 
 /// For a stage whose input stages are not all completed, we say it's a unresolved stage

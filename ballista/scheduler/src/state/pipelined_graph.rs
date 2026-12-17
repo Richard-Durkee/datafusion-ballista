@@ -73,11 +73,12 @@ use crate::scheduler_server::event::QueryStageSchedulerEvent;
 use crate::scheduler_server::timestamp_millis;
 use crate::state::execution_graph::{
     ExecutionGraph, ExecutionGraphBox, ExecutionStage, ExecutionStageBuilder,
-    RunningTaskInfo, waiting_external_inputs,
+    RunningTaskInfo, finished_stages, waiting_external_inputs,
 };
 use crate::state::execution_stage::{
     PendingPartitions, RunningStage, external_fetch_failures, external_reader_partitions,
-    fold_external_locations, stage_input_partitions, with_external_locations,
+    fold_external_locations, plan_without_locations, stage_input_partitions,
+    with_external_locations,
 };
 use crate::state::task_builder::stages_read_whole;
 
@@ -1058,6 +1059,13 @@ impl ExecutionGraph for PipelinedExecutionGraph {
         Box::new(self.clone())
     }
 
+    fn finished_copy(&self) -> ExecutionGraphBox {
+        let mut copy = self.clone();
+        copy.stages = finished_stages(&self.stages);
+        copy.physical_plan = plan_without_locations(&self.physical_plan);
+        Box::new(copy)
+    }
+
     fn as_pipelined(&self) -> Option<&PipelinedExecutionGraph> {
         Some(self)
     }
@@ -1305,6 +1313,35 @@ mod tests {
     fn contains_unresolved(plan: &Arc<dyn ExecutionPlan>) -> bool {
         plan.is::<UnresolvedShuffleExec>()
             || plan.children().iter().any(|c| contains_unresolved(c))
+    }
+
+    #[tokio::test]
+    async fn finished_copy_drops_the_locations_of_hash_readers() {
+        let mut graph = pipelined_join_graph().await;
+        place(&mut graph);
+        graph.abort_running("cancelled".to_owned());
+
+        let copy = graph.finished_copy();
+        let all_readers = |graph: &dyn ExecutionGraph| -> Vec<_> {
+            let mut stages: Vec<_> = graph.stages().iter().collect();
+            stages.sort_by_key(|(id, _)| **id);
+            let plans = stages.iter().map(|(_, stage)| stage.plan_arc());
+            plans.flat_map(|plan| readers(&plan)).collect()
+        };
+        let before = all_readers(&graph);
+        let after = all_readers(copy.as_ref());
+        assert!(!before.is_empty());
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.iter().zip(&after) {
+            assert!(
+                before
+                    .partition
+                    .iter()
+                    .any(|producers| !producers.is_empty())
+            );
+            assert_eq!(before.partition.len(), after.partition.len());
+            assert!(after.broadcast || after.partition.iter().all(Vec::is_empty));
+        }
     }
 
     fn readers(plan: &Arc<dyn ExecutionPlan>) -> Vec<PipelinedShuffleReaderExec> {

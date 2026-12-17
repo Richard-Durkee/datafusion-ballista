@@ -97,6 +97,26 @@ impl PipelinedShuffleReaderExec {
         Ok(Self::new(stage_id, partition, schema, partitioning, false))
     }
 
+    /// This reader without the locations it reads, for showing the plan of a
+    /// job that has ended. A broadcast reader shows how many producers it
+    /// has, so it keeps its one list of them.
+    pub fn without_locations(&self) -> Self {
+        let partition = if self.broadcast {
+            self.partition.clone()
+        } else {
+            vec![vec![]; self.partition.len()]
+        };
+        Self {
+            stage_id: self.stage_id,
+            schema: self.schema.clone(),
+            partition,
+            broadcast: self.broadcast,
+            properties: self.properties.clone(),
+            metrics: self.metrics.clone(),
+            client_pool: self.client_pool.clone(),
+        }
+    }
+
     /// Creates a broadcast reader: one output partition that streams every
     /// location.
     pub fn new_broadcast(

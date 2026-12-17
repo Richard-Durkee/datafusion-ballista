@@ -862,7 +862,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                     .map(|graph| graph.take_reservation())
                     .unwrap_or_default();
 
-                (graph.cloned(), graph.intermediate_stage_ids(), reservation)
+                (
+                    graph.finished_copy(),
+                    graph.intermediate_stage_ids(),
+                    reservation,
+                )
             };
 
             let release_result = if reservation.is_empty() {
@@ -912,7 +916,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
                 .as_pipelined_mut()
                 .map(|graph| graph.take_reservation())
                 .unwrap_or_default();
-            let snapshot = guard.cloned();
+            let snapshot = guard.finished_copy();
             if let Some(mut job_info) = self.active_job_cache.get_mut(job_id) {
                 job_info.status = snapshot.status().status.clone();
             }

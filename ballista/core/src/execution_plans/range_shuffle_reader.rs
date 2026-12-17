@@ -204,6 +204,23 @@ impl RangeShuffleReaderExec {
         }
     }
 
+    /// This reader without the locations it reads, for showing the plan of a
+    /// stage that will not run again.
+    pub fn without_locations(&self) -> Self {
+        Self {
+            stage_id: self.stage_id,
+            schema: self.schema.clone(),
+            partition: vec![vec![]; self.partition.len()],
+            merge_ordering: self.merge_ordering.clone(),
+            fetch: self.fetch,
+            bounds: self.bounds.clone(),
+            metrics: self.metrics.clone(),
+            properties: self.properties.clone(),
+            work_dir: self.work_dir.clone(),
+            client_pool: self.client_pool.clone(),
+        }
+    }
+
     /// Sort key the merge preserves.
     pub fn merge_ordering(&self) -> &LexOrdering {
         &self.merge_ordering

@@ -59,7 +59,7 @@ pub(crate) use crate::state::execution_stage::{
 };
 use crate::state::execution_stage::{
     RunningStage, external_fetch_failures, external_inputs, external_reader_partitions,
-    fold_external_locations, reads_external_data_on,
+    fold_external_locations, plan_without_locations, reads_external_data_on,
 };
 use crate::state::pipelined_graph::PipelinedExecutionGraph;
 use crate::state::task_manager::UpdatedStages;
@@ -372,6 +372,13 @@ pub trait ExecutionGraph: Debug {
     /// graph, so running the copy changes this graph's plan. Only a warning in
     /// the log says so.
     fn cloned(&self) -> ExecutionGraphBox;
+
+    /// A copy of this graph to keep once its job has ended. It describes the
+    /// job as this graph does but may leave out what only running it needs,
+    /// such as its stages' shuffle locations.
+    fn finished_copy(&self) -> ExecutionGraphBox {
+        self.cloned()
+    }
 
     /// The graph as a pipelined job's, which places every task at once, or
     /// `None` for a graph that schedules stage by stage.
@@ -847,6 +854,25 @@ impl StaticExecutionGraph {
 impl ExecutionGraph for StaticExecutionGraph {
     fn cloned(&self) -> ExecutionGraphBox {
         Box::new(self.clone())
+    }
+
+    fn finished_copy(&self) -> ExecutionGraphBox {
+        Box::new(Self {
+            scheduler_id: self.scheduler_id.clone(),
+            job_id: self.job_id.clone(),
+            job_name: self.job_name.clone(),
+            session_id: self.session_id.clone(),
+            status: self.status.clone(),
+            queued_at: self.queued_at,
+            start_time: self.start_time,
+            end_time: self.end_time,
+            stages: finished_stages(&self.stages),
+            output_locations: self.output_locations.clone(),
+            failed_stage_attempts: self.failed_stage_attempts.clone(),
+            session_config: self.session_config.clone(),
+            logical_plan: self.logical_plan.clone(),
+            physical_plan: plan_without_locations(&self.physical_plan),
+        })
     }
 
     fn job_id(&self) -> &JobId {
@@ -2118,6 +2144,16 @@ fn record_stage_failure(
     {
         failed_stages.insert(stage_id, reason);
     }
+}
+
+/// The stages of a job that has ended; see [`ExecutionStage::finished_copy`].
+pub(crate) fn finished_stages(
+    stages: &HashMap<usize, ExecutionStage>,
+) -> HashMap<usize, ExecutionStage> {
+    stages
+        .iter()
+        .map(|(id, stage)| (*id, stage.finished_copy()))
+        .collect()
 }
 
 pub(crate) fn partition_to_location(

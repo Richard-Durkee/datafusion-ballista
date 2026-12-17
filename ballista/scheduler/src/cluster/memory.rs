@@ -480,8 +480,10 @@ impl JobState for InMemoryJobState {
                 job_info.update_subscribers(status.clone());
             }
 
-            self.completed_jobs
-                .insert(job_id.to_owned(), (status.clone(), Some(graph.cloned())));
+            self.completed_jobs.insert(
+                job_id.to_owned(),
+                (status.clone(), Some(graph.finished_copy())),
+            );
         } else {
             // otherwise update running job
             if let Some(mut job_info) = self.running_jobs.get_mut(job_id) {
