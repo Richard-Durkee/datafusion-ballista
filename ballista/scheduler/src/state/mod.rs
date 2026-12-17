@@ -69,6 +69,7 @@ pub mod pipelined_graph;
 pub(crate) mod pipelined_join_selection;
 /// Session state management.
 pub mod session_manager;
+pub(crate) mod speculative;
 /// Per-task plan rewriter (restrict scan/shuffle-reader to task's slice).
 pub mod task_builder;
 /// Task scheduling and lifecycle management.
@@ -245,9 +246,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
         let mut schedulable_tasks = self.bind_pipelined_jobs(&sender).await?;
         schedulable_tasks.extend(
             self.executor_manager
-                .bind_schedulable_tasks(self.task_manager.get_running_job_cache())
+                .bind_schedulable_tasks(self.task_manager.get_schedulable_job_cache())
                 .await?,
         );
+        // Speculative jobs only get what is left.
+        schedulable_tasks.extend(self.bind_speculative_jobs(&sender).await?);
         if schedulable_tasks.is_empty() {
             debug!("No schedulable tasks found to be launched");
             return Ok(());
@@ -641,6 +644,21 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerState<T,
         subscriber: Option<JobStatusSubscriber>,
     ) -> Result<()> {
         let start = Instant::now();
+
+        // Such a job must be placed at once or not at all, which takes a
+        // scheduler that pushes tasks to executors.
+        if session_ctx
+            .state()
+            .config()
+            .ballista_config()
+            .speculative_single_task()
+            && !self.config.is_push_staged_scheduling()
+        {
+            return Err(BallistaError::General(
+                "a speculative single-task job requires push-staged scheduling"
+                    .to_owned(),
+            ));
+        }
 
         let pipelined = session_ctx.state().config().ballista_execution_mode()?
             == ExecutionMode::Pipelined;

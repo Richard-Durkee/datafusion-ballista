@@ -157,13 +157,16 @@ impl<T: 'static + AsLogicalPlan> QueryPlanner for BallistaQueryPlanner<T> {
                 _ => {
                     log::debug!("create_physical_plan - handling general statement");
 
-                    Ok(Arc::new(DistributedQueryExec::<T>::with_extension(
-                        self.scheduler_url.clone(),
-                        self.config.clone(),
-                        logical_plan.clone(),
-                        self.extension_codec.clone(),
-                        session_state.session_id().to_string(),
-                    )))
+                    Ok(Arc::new(
+                        DistributedQueryExec::<T>::with_extension(
+                            self.scheduler_url.clone(),
+                            self.config.clone(),
+                            logical_plan.clone(),
+                            self.extension_codec.clone(),
+                            session_state.session_id().to_string(),
+                        )
+                        .with_speculation(true),
+                    ))
                 }
             }
         }

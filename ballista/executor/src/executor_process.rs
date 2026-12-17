@@ -42,6 +42,7 @@ use tokio::{fs, time};
 use tonic::transport::Channel;
 
 use datafusion::execution::disk_manager::DEFAULT_MAX_TEMP_DIRECTORY_SIZE;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsumersPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::SessionConfig;
@@ -350,7 +351,7 @@ fn memory_pool_policy(
         )));
     }
     Ok(Arc::new(
-        move |base: Arc<RuntimeEnv>, _config: &SessionConfig, vcores_consumed: u32| {
+        move |base: Arc<RuntimeEnv>, config: &SessionConfig, vcores_consumed: u32| {
             // Multi-partition tasks that claim N vcores get N × per-vcore
             // share of the executor's memory pool. A collapse task with
             // vcores_consumed=1 (see scheduler `bind_one`) gets the
@@ -361,9 +362,16 @@ fn memory_pool_policy(
                 FairSpillPool::new(size),
                 TOP_MEMORY_CONSUMERS,
             ));
-            RuntimeEnvBuilder::from_runtime_env(&base)
-                .with_memory_pool(pool)
-                .build_arc()
+            let mut runtime =
+                RuntimeEnvBuilder::from_runtime_env(&base).with_memory_pool(pool);
+            // A speculative run that needs to spill is too big to be worth
+            // finishing, so it fails and leaves the query to the distributed job.
+            if config.ballista_config().speculative_single_task() {
+                runtime = runtime.with_disk_manager_builder(
+                    DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+                );
+            }
+            runtime.build_arc()
         },
     ))
 }
@@ -1828,6 +1836,19 @@ mod memory_pool_tests {
         drop(first);
         drop(second);
         assert_eq!(metrics.snapshot().unwrap().pool_count, 0);
+    }
+
+    #[test]
+    fn only_speculative_tasks_cannot_spill() {
+        use ballista_core::config::BALLISTA_SPECULATIVE_SINGLE_TASK;
+
+        let policy = memory_pool_policy(8192, 8).unwrap();
+        for speculative in [false, true] {
+            let config = SessionConfig::new_with_ballista()
+                .set_bool(BALLISTA_SPECULATIVE_SINGLE_TASK, speculative);
+            let runtime = policy(Arc::new(RuntimeEnv::default()), &config, 4).unwrap();
+            assert_eq!(runtime.disk_manager.tmp_files_enabled(), !speculative);
+        }
     }
 
     #[test]

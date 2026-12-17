@@ -40,6 +40,7 @@ mod shuffle_reader;
 mod shuffle_writer;
 mod shuffle_writer_trait;
 pub mod sort_shuffle;
+mod speculative;
 #[cfg(test)]
 pub(crate) mod test_util;
 mod unordered_range_repartition;

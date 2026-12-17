@@ -35,6 +35,9 @@ use crate::state::pipelined_graph::PipelinedExecutionGraph;
 use crate::state::pipelined_join_selection::{
     PipelinedJoinSelection, create_pipelined_physical_plan,
 };
+use crate::state::speculative::{
+    SingleStagePlanner, Speculation, create_single_task_plan,
+};
 use crate::state::task_builder::restrict_plan_to_partitions;
 use ballista_core::error::BallistaError;
 use ballista_core::error::Result;
@@ -172,16 +175,20 @@ pub struct JobInfoCache {
     pub execution_graph: Arc<RwLock<ExecutionGraphBox>>,
     /// Cached job status for quick access.
     pub status: Option<job_status::Status>,
+    /// The job's part in a speculative query, if any.
+    pub(crate) speculation: Speculation,
 }
 
 impl JobInfoCache {
     /// Creates a new `JobInfoCache` from an execution graph.
     pub fn new(graph: ExecutionGraphBox) -> Self {
         let status = graph.status().status.clone();
+        let speculation = Speculation::of(&graph.session_config());
 
         Self {
             execution_graph: Arc::new(RwLock::new(graph)),
             status,
+            speculation,
         }
     }
 }
@@ -325,7 +332,27 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             SubmitPlan::Physical(_) => plan,
         };
 
+        let single_task = session_config.ballista_config().speculative_single_task();
         let mut graph = match plan {
+            SubmitPlan::Logical(logical_plan) if single_task => {
+                debug!("Planning the whole query as a single task");
+                Box::new(StaticExecutionGraph::new(
+                    &self.scheduler_id,
+                    job_id,
+                    job_name,
+                    &ctx.session_id(),
+                    create_single_task_plan(&session_state, logical_plan).await?,
+                    queued_at,
+                    Arc::new(ctx.copied_config()),
+                    &mut SingleStagePlanner,
+                    Some(logical_plan.display_indent().to_string()),
+                )?) as ExecutionGraphBox
+            }
+            SubmitPlan::Physical(_) if single_task => {
+                return Err(BallistaError::NotImplemented(
+                    "a speculative single-task job needs a logical plan".to_owned(),
+                ));
+            }
             // A pipelined job plans with the static planner whatever the AQE
             // setting: AQE plans a stage only once the stages it reads have
             // finished, and a pipelined job runs them all at once.
@@ -526,6 +553,18 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
             })
             .collect::<HashMap<_, _>>();
         Arc::new(ret)
+    }
+
+    /// Returns the running jobs whose tasks go to any free vcore: all but the
+    /// speculative single-task jobs, which
+    /// [`SchedulerState::bind_speculative_jobs`](crate::state::SchedulerState)
+    /// places.
+    pub(crate) fn get_schedulable_job_cache(&self) -> Arc<HashMap<JobId, JobInfoCache>> {
+        let mut jobs = self.get_running_job_cache();
+        if jobs.values().any(|job| job.speculation.is_single_task()) {
+            Arc::make_mut(&mut jobs).retain(|_, job| !job.speculation.is_single_task());
+        }
+        jobs
     }
 
     /// Get a list of jobs from the active cache only (running and queued jobs).

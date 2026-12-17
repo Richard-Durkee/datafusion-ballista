@@ -19,6 +19,7 @@ use crate::JobId;
 use crate::client::BallistaClient;
 use crate::config::BallistaConfig;
 use crate::error::BallistaError;
+use crate::execution_plans::speculative;
 use crate::extension::{
     BallistaConfigGrpcEndpoint, BallistaGrpcMetadataInterceptor, SessionConfigExt,
 };
@@ -52,7 +53,7 @@ use datafusion_proto::logical_plan::{
 };
 use datafusion_proto::physical_plan::{AsExecutionPlan, PhysicalExtensionCodec};
 use futures::stream::BoxStream;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use std::fmt::Debug;
@@ -95,6 +96,8 @@ pub struct DistributedQueryExec<T: 'static + AsLogicalPlan> {
     metrics: ExecutionPlanMetricsSet,
     /// The scheduler job id after the query has been accepted.
     job_id: Arc<Mutex<Option<JobId>>>,
+    /// Whether the session may race this query against a single-executor run.
+    speculation: bool,
 }
 
 impl<T: 'static + AsLogicalPlan> DistributedQueryExec<T> {
@@ -118,6 +121,7 @@ impl<T: 'static + AsLogicalPlan> DistributedQueryExec<T> {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             job_id: Arc::new(Mutex::new(None)),
+            speculation: false,
         }
     }
 
@@ -142,7 +146,15 @@ impl<T: 'static + AsLogicalPlan> DistributedQueryExec<T> {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             job_id: Arc::new(Mutex::new(None)),
+            speculation: false,
         }
+    }
+
+    /// Sets whether the query may be raced against a run on a single executor
+    /// when `ballista.execution.speculative.enabled` is set. Off by default.
+    pub fn with_speculation(mut self, speculation: bool) -> Self {
+        self.speculation = speculation;
+        self
     }
 
     /// Returns the Ballista scheduler URL.
@@ -283,6 +295,7 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
             )),
             metrics: ExecutionPlanMetricsSet::new(),
             job_id: Arc::clone(&self.job_id),
+            speculation: self.speculation,
         }))
     }
 
@@ -324,40 +337,23 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
             &grpc_config,
         );
 
-        if bc.client_pull() {
-            let stream = futures::stream::once(execute_query_pull(
-                query,
-                fetch,
-                grpc_config,
-                Arc::new(self.metrics.clone()),
-                Arc::clone(&self.job_id),
-                partition,
-                session_config.ballista_grpc_interceptor(),
-            ))
-            .try_flatten()
-            .inspect(move |batch| {
-                metric_total_bytes.add(
-                    batch
-                        .as_ref()
-                        .map(|b| b.get_array_memory_size())
-                        .unwrap_or(0),
-                );
-
-                metric_row_count.add(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
-            });
-
-            let schema = self.schema();
-            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        let client = JobClient {
+            pull: bc.client_pull(),
+            fetch,
+            grpc_config,
+            metrics: Arc::new(self.metrics.clone()),
+            partition,
+            grpc_interceptor: session_config.ballista_grpc_interceptor(),
+        };
+        let results = if self.speculation
+            && bc.speculative_enabled()
+            && speculative::can_race(&self.plan)?
+        {
+            speculative::execute(client, query, bc, Arc::clone(&self.job_id)).boxed()
         } else {
-            let stream = futures::stream::once(execute_query_push(
-                query,
-                fetch,
-                grpc_config,
-                Arc::new(self.metrics.clone()),
-                Arc::clone(&self.job_id),
-                partition,
-                session_config.ballista_grpc_interceptor(),
-            ))
+            client.execute(query, Arc::clone(&self.job_id)).boxed()
+        };
+        let stream = futures::stream::once(results)
             .try_flatten()
             .inspect(move |batch| {
                 metric_total_bytes.add(
@@ -370,13 +366,69 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
                 metric_row_count.add(batch.as_ref().map(|b| b.num_rows()).unwrap_or(0));
             });
 
-            let schema = self.schema();
-            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
-        }
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+}
+
+/// Submits jobs to the scheduler and streams their results back.
+#[derive(Clone)]
+pub(super) struct JobClient {
+    /// Poll for job status rather than have the scheduler push it.
+    pull: bool,
+    fetch: PipelinedFetch,
+    grpc_config: GrpcClientConfig,
+    pub(super) metrics: Arc<ExecutionPlanMetricsSet>,
+    pub(super) partition: usize,
+    grpc_interceptor: Arc<BallistaGrpcMetadataInterceptor>,
+}
+
+impl JobClient {
+    /// Submits `query` and waits until its results can be read. `job_id` is set
+    /// as soon as the scheduler names the job. Dropping the future after that
+    /// cancels the job.
+    pub(super) async fn execute(
+        self,
+        query: ExecuteQueryParams,
+        job_id: Arc<Mutex<Option<JobId>>>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let Self {
+            pull,
+            fetch,
+            grpc_config,
+            metrics,
+            partition,
+            grpc_interceptor,
+        } = self;
+        if pull {
+            execute_query_pull(
+                query,
+                fetch,
+                grpc_config,
+                metrics,
+                job_id,
+                partition,
+                grpc_interceptor,
+            )
+            .await
+        } else {
+            execute_query_push(
+                query,
+                fetch,
+                grpc_config,
+                metrics,
+                job_id,
+                partition,
+                grpc_interceptor,
+            )
+            .await
+        }
     }
 }
 

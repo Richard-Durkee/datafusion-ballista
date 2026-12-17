@@ -252,6 +252,32 @@ pub const BALLISTA_SCHEDULER_SHARE_FILE_STATISTICS_CACHE: &str =
 /// [`ExecutionMode`] for the values.
 pub const BALLISTA_EXECUTION_MODE: &str = "ballista.execution.mode";
 
+/// Configuration key for racing a query's distributed job against a run of the
+/// whole query as one task on a single executor.
+pub const BALLISTA_SPECULATIVE_ENABLED: &str = "ballista.execution.speculative.enabled";
+
+/// Configuration key for how long the single-executor run has to itself before
+/// the distributed job is submitted, in milliseconds.
+pub const BALLISTA_SPECULATIVE_DELAY_MS: &str = "ballista.execution.speculative.delay_ms";
+
+/// Configuration key for how long the single-executor run may take before it is
+/// cancelled, in milliseconds.
+pub const BALLISTA_SPECULATIVE_TIMEOUT_MS: &str =
+    "ballista.execution.speculative.timeout_ms";
+
+/// Configuration key for how many vcores of one executor the single-executor
+/// run takes, and with them its share of that executor's memory.
+pub const BALLISTA_SPECULATIVE_VCORES: &str = "ballista.execution.speculative.vcores";
+
+/// Configuration key linking the two jobs of one race. Set by the client on
+/// both submissions, never by users.
+pub const BALLISTA_SPECULATIVE_RACE_ID: &str = "ballista.execution.speculative.race_id";
+
+/// Configuration key marking the single-executor job of a race. Set by the
+/// client, never by users.
+pub const BALLISTA_SPECULATIVE_SINGLE_TASK: &str =
+    "ballista.execution.speculative.single_task";
+
 /// Configuration key for how many batches each output partition of a
 /// pipelined stage buffers before its producer waits for the consumer.
 pub const BALLISTA_PIPELINED_QUEUE_CAPACITY: &str = "ballista.pipelined.queue_capacity";
@@ -674,6 +700,61 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
                 .to_string(),
             DataType::Utf8,
             Some(ExecutionMode::Staged.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_ENABLED.to_string(),
+            "Race each query's distributed job against a run of the whole query \
+             as one task on a single executor, and return the result of whichever \
+             finishes first. The single-executor run only uses vcores that are \
+             free, and is dropped when another query needs them, when it runs out \
+             of memory, or after `ballista.execution.speculative.timeout_ms`. \
+             Writes are never raced. Requires push-staged scheduling; a \
+             pull-staged scheduler only runs the distributed job."
+                .to_string(),
+            DataType::Boolean,
+            Some(false.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_DELAY_MS.to_string(),
+            "How long the single-executor run of a speculative query has before \
+             the distributed job is submitted, in milliseconds. The distributed \
+             job is submitted at once if that run cannot start or fails."
+                .to_string(),
+            DataType::UInt64,
+            Some(200.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_TIMEOUT_MS.to_string(),
+            "How long the single-executor run of a speculative query may take \
+             before it is cancelled, in milliseconds."
+                .to_string(),
+            DataType::UInt64,
+            Some(2000.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_VCORES.to_string(),
+            "Vcores of one executor the single-executor run of a speculative \
+             query takes. It gets the same share of that executor's memory pool, \
+             and fails rather than spills when it needs more. At least 1."
+                .to_string(),
+            DataType::UInt64,
+            Some(4.to_string()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_RACE_ID.to_string(),
+            "Links the two jobs of a speculative query. Set by the client, not \
+             meant to be set by users."
+                .to_string(),
+            DataType::Utf8,
+            Some(String::new()),
+        ),
+        ConfigEntry::new(
+            BALLISTA_SPECULATIVE_SINGLE_TASK.to_string(),
+            "Marks the single-executor job of a speculative query. Set by the \
+             client, not meant to be set by users."
+                .to_string(),
+            DataType::Boolean,
+            Some(false.to_string()),
         ),
         ConfigEntry::new(
             BALLISTA_PIPELINED_QUEUE_CAPACITY.to_string(),
@@ -1174,6 +1255,42 @@ impl BallistaConfig {
     /// Returns how a job's stages exchange data.
     pub fn execution_mode(&self) -> std::result::Result<ExecutionMode, DataFusionError> {
         self.get_string_setting(BALLISTA_EXECUTION_MODE).parse()
+    }
+
+    /// Whether queries race a single-executor run against the distributed job.
+    pub fn speculative_enabled(&self) -> bool {
+        self.get_bool_setting(BALLISTA_SPECULATIVE_ENABLED)
+    }
+
+    /// Returns the single-executor run's head start over the distributed job.
+    pub fn speculative_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.get_usize_setting(BALLISTA_SPECULATIVE_DELAY_MS) as u64,
+        )
+    }
+
+    /// Returns how long the single-executor run may take.
+    pub fn speculative_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.get_usize_setting(BALLISTA_SPECULATIVE_TIMEOUT_MS) as u64,
+        )
+    }
+
+    /// Returns how many vcores the single-executor run takes, at least one.
+    pub fn speculative_vcores(&self) -> usize {
+        self.get_usize_setting(BALLISTA_SPECULATIVE_VCORES).max(1)
+    }
+
+    /// Returns the id shared by the two jobs of a race, or `None` for a job
+    /// that is not part of one.
+    pub fn speculative_race_id(&self) -> Option<String> {
+        Some(self.get_string_setting(BALLISTA_SPECULATIVE_RACE_ID))
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Whether this is the single-executor job of a race.
+    pub fn speculative_single_task(&self) -> bool {
+        self.get_bool_setting(BALLISTA_SPECULATIVE_SINGLE_TASK)
     }
 
     /// Returns how many batches each pipelined output partition buffers before
