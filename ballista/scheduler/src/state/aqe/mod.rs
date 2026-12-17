@@ -24,7 +24,7 @@ use crate::state::aqe::execution_plan::{ExchangeExec, RangeRepartitionRouting};
 use crate::state::aqe::planner::{AdaptivePlanner, AdaptiveStageInfo};
 use crate::state::execution_graph::{
     ExecutionGraph, ExecutionGraphBox, ExecutionStage, ResolvedStage, RunningTaskInfo,
-    StageOutput,
+    StageOutput, finished_stages,
 };
 use crate::state::execution_stage::{
     RunningStage, external_fetch_failures, external_inputs,
@@ -912,6 +912,27 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
             ),
         }
         Box::new(copy)
+    }
+
+    fn finished_copy(&self) -> ExecutionGraphBox {
+        Box::new(Self {
+            scheduler_id: self.scheduler_id.clone(),
+            planner: self.planner.finished_copy(),
+            runtime_filters: self.runtime_filters.clone(),
+            job_id: self.job_id.clone(),
+            job_name: self.job_name.clone(),
+            session_id: self.session_id.clone(),
+            status: self.status.clone(),
+            queued_at: self.queued_at,
+            start_time: self.start_time,
+            end_time: self.end_time,
+            stages: finished_stages(&self.stages),
+            retired_stages: self.retired_stages.clone(),
+            output_locations: self.output_locations.clone(),
+            failed_stage_attempts: self.failed_stage_attempts.clone(),
+            session_config: self.session_config.clone(),
+            logical_plan: self.logical_plan.clone(),
+        })
     }
 
     fn job_id(&self) -> &JobId {

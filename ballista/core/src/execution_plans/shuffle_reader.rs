@@ -291,6 +291,35 @@ impl ShuffleReaderExec {
         Ok(reader)
     }
 
+    /// This reader without the locations it reads, for showing the plan of a
+    /// stage that will not run again. The first location stays, which names
+    /// the job and stage the data came from.
+    pub fn without_locations(&self) -> Self {
+        let mut partition = vec![vec![]; self.partition.len()];
+        if let Some((index, location)) = self
+            .partition
+            .iter()
+            .enumerate()
+            .find_map(|(index, locations)| Some((index, locations.first()?)))
+        {
+            partition[index] = vec![location.clone()];
+        }
+        Self {
+            stage_id: self.stage_id,
+            schema: self.schema.clone(),
+            partition,
+            broadcast: self.broadcast,
+            upstream_partition_count: self.upstream_partition_count,
+            coalesce: self.coalesce.clone(),
+            skew_join: self.skew_join.clone(),
+            metrics: self.metrics.clone(),
+            properties: self.properties.clone(),
+            work_dir: self.work_dir.clone(),
+            client_pool: self.client_pool.clone(),
+            broadcast_cache: self.broadcast_cache.clone(),
+        }
+    }
+
     /// changes work dir where shuffle files are located
     pub fn with_work_dir(&self, work_dir: String) -> Self {
         Self {

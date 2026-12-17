@@ -63,6 +63,8 @@ pub mod execution_graph_dot;
 pub mod execution_stage;
 /// Executor registration and management.
 pub mod executor_manager;
+#[cfg(all(test, feature = "rest-api"))]
+mod finished_copy_tests;
 // Documented in the module itself: outer docs here would make rustdoc
 // resolve the module's intra-doc links from this module instead.
 pub mod pipelined_graph;

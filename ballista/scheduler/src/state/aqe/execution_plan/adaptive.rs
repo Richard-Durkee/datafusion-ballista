@@ -91,6 +91,19 @@ impl AdaptiveDatafusionExec {
         &self.input
     }
 
+    /// This root without the locations of the job's output, which the job's
+    /// graph holds too. It still shows whether its stage was resolved.
+    pub(crate) fn without_locations(&self) -> Self {
+        let resolved = self.shuffle_created().then(Vec::new);
+        Self {
+            input: self.input.clone(),
+            shuffle_partitions: Arc::new(Mutex::new(resolved)),
+            stage_id: self.stage_id.clone(),
+            plan_id: self.plan_id,
+            is_final: self.is_final.clone(),
+        }
+    }
+
     /// This root, over its input, with copies of its state from `state`.
     pub(crate) fn detached(&self, state: &mut DetachedState) -> Self {
         Self {

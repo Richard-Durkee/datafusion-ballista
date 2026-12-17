@@ -32,7 +32,7 @@ use crate::state::aqe::optimizer_rule::{
 use crate::state::aqe::plan_change_log::{Pass, PlanChangeLog};
 use crate::state::aqe::reuse_exchange::{ReuseKey, reuse_key};
 use crate::state::distributed_explain::handle_explain_plan;
-use crate::state::execution_stage::StageOutput;
+use crate::state::execution_stage::{StageOutput, plan_without_locations};
 use ballista_core::JobId;
 use ballista_core::execution_plans::ShuffleWriter;
 use ballista_core::extension::SessionConfigExt;
@@ -352,6 +352,26 @@ impl AdaptivePlanner {
             copy.plan_id_generator = Some(plan_ids);
         }
         Ok(copy)
+    }
+
+    /// A copy of this planner for a job that has ended. It keeps the plan,
+    /// without its shuffle locations, and none of the state that replanning
+    /// uses.
+    pub(crate) fn finished_copy(&self) -> Self {
+        Self {
+            stage_id_generator: self.stage_id_generator,
+            session_state: self.session_state.clone(),
+            physical_planner: self.physical_planner.clone(),
+            plan: plan_without_locations(&self.plan),
+            runnable_stage_cache: HashMap::new(),
+            job_id: self.job_id.clone(),
+            runnable_stage_output: HashMap::new(),
+            reusable_stages: HashMap::new(),
+            physical_codec: self.physical_codec.clone(),
+            adaptive_rules: self.adaptive_rules.clone(),
+            runtime_filters: None,
+            plan_id_generator: self.plan_id_generator.clone(),
+        }
     }
 
     /// Cancels a stage by its ID.
