@@ -26,6 +26,7 @@ use crate::state::cache_registry::{
 use crate::state::execution_graph::{ExecutionGraphBox, TaskDescription};
 use crate::state::session_manager::share_file_statistics_cache;
 use crate::state::task_manager::JobInfoCache;
+use crate::state::task_manager::JobOverview;
 use ballista_core::config::BallistaConfig;
 use ballista_core::error::Result;
 use ballista_core::execution_plans::{
@@ -149,11 +150,18 @@ impl BallistaCluster {
             .clone()
             .unwrap_or_else(|| Arc::new(default_config_producer));
 
-        Ok(BallistaCluster::new_memory(
-            scheduler,
-            session_builder,
-            config_producer,
-        ))
+        Ok(Self {
+            cluster_state: Arc::new(InMemoryClusterState::default()),
+            job_state: Arc::new(
+                InMemoryJobState::new(
+                    scheduler,
+                    share_file_statistics_cache(session_builder),
+                    config_producer,
+                )
+                .with_finished_graph_limit(config.finished_job_graph_limit),
+            ),
+            cache_state: Arc::new(InMemoryCacheState::default()),
+        })
     }
 
     /// Returns the cluster state backend.
@@ -383,6 +391,15 @@ pub trait JobState: Send + Sync {
         &self,
         job_id: &JobId,
     ) -> Result<Option<ExecutionGraphBox>>;
+
+    /// The overview kept of a job whose graph was dropped to save memory, or
+    /// `None` if the job still has its graph or never had one.
+    async fn get_dropped_graph_overview(
+        &self,
+        _job_id: &JobId,
+    ) -> Result<Option<JobOverview>> {
+        Ok(None)
+    }
 
     /// Persists the current state of an owned job.
     ///
