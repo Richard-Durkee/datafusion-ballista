@@ -67,6 +67,7 @@ macro_rules! assert_plan {
     }};
 }
 
+pub mod alloc_accounting;
 /// Client utilities for connecting to Ballista schedulers.
 pub mod client;
 /// Connection pool for reusing `BallistaClient` instances across requests.
