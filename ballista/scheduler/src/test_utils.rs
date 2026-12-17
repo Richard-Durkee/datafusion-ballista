@@ -480,7 +480,7 @@ impl TaskLauncher for RejectingTaskLauncher {
 
 /// Test harness for scheduler integration tests.
 pub struct SchedulerTest {
-    scheduler: SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
+    pub(crate) scheduler: SchedulerServer<LogicalPlanNode, PhysicalPlanNode>,
     session_config: SessionConfig,
     status_receiver: Option<Receiver<(String, Vec<TaskStatus>)>>,
     unreachable_executors: Arc<Mutex<HashSet<String>>>,

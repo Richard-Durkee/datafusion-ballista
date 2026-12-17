@@ -1547,6 +1547,23 @@ mod tests {
         assert_eq!(completed_jobs(&metrics), 1, "just the materialize job");
     }
 
+    #[tokio::test]
+    async fn the_state_of_a_cancelled_waiting_job_is_cleaned_up() {
+        let config = SchedulerConfig::default()
+            .with_finished_job_state_clean_up_interval_seconds(1);
+        let (mut test, _metrics) = scheduler_test_with(config, None).await;
+        let plan = cache_over("c1", aggregation_logical_plan(2));
+        let read = test.submit("query", &plan).await.unwrap();
+        test.cancel(&read).await.unwrap();
+
+        let removed = crate::test_utils::await_condition(
+            Duration::from_millis(100),
+            50,
+            || async { Ok(test.job_status(&read).await?.is_none()) },
+        );
+        assert!(removed.await.unwrap());
+    }
+
     fn failure(status: &JobStatus) -> String {
         match &status.status {
             Some(Status::Failed(failed)) => failed.error.clone(),

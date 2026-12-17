@@ -25,6 +25,7 @@ use ballista_core::serde::protobuf::{FailedJob, JobStatus, QueuedJob, job_status
 use ballista_core::serde::scheduler::PartitionLocation;
 use ballista_core::utils::panic_payload_message;
 use ballista_core::{JobId, JobStatusSubscriber};
+use dashmap::{DashMap, DashSet};
 use datafusion::prelude::SessionContext;
 use futures::FutureExt;
 use log::{debug, error, info, trace, warn};
@@ -48,6 +49,28 @@ use crate::scheduler_server::event_log;
 use crate::state::SchedulerState;
 use crate::state::cache_linker::JobEnd;
 
+/// A job between its `JobQueued` event and the event that ends its planning.
+struct PlanningJob {
+    job_name: String,
+    queued_at: u64,
+    subscriber: Option<JobStatusSubscriber>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PlanningJob {
+    /// Tells the client at once, as planning may go on for long. The job is
+    /// dropped when its planning ends.
+    fn cancel(&self, job_id: &JobId) {
+        if !self.cancelled.swap(true, Ordering::SeqCst)
+            && let Some(subscriber) = &self.subscriber
+        {
+            let reason = "Cancelled".to_owned();
+            let job_name = self.job_name.clone();
+            notify_planning_failed(subscriber, job_id, job_name, reason, self.queued_at);
+        }
+    }
+}
+
 pub(crate) struct QueryStageScheduler<
     T: 'static + AsLogicalPlan,
     U: 'static + AsExecutionPlan,
@@ -60,6 +83,10 @@ pub(crate) struct QueryStageScheduler<
     /// per executor, and each would otherwise arm its own timer and fail every
     /// running job again. See <https://github.com/apache/datafusion-ballista/issues/2029>
     no_executor_check_pending: Arc<AtomicBool>,
+    planning_jobs: DashMap<JobId, PlanningJob>,
+    /// Queued jobs cancelled before their `JobQueued` event: queries released
+    /// from waiting on a cache.
+    cancelled_before_planning: DashSet<JobId>,
     /// Tees scheduler events into a durable per-job event log. `None` unless
     /// `event_log_dir` is configured.
     #[cfg(feature = "rest-api")]
@@ -80,6 +107,8 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
             metrics_collector,
             config,
             no_executor_check_pending: Arc::new(AtomicBool::new(false)),
+            planning_jobs: DashMap::new(),
+            cancelled_before_planning: DashSet::new(),
             #[cfg(feature = "rest-api")]
             event_log,
         }
@@ -134,6 +163,28 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
             )
             .await?;
         Ok(())
+    }
+
+    /// Whether the job has succeeded or failed, and the event that reports it
+    /// is still to come.
+    async fn awaits_final_event(&self, job_id: &JobId) -> bool {
+        let task_manager = &self.state.task_manager;
+        let Some(graph) = task_manager.get_active_execution_graph(job_id) else {
+            return false;
+        };
+        let graph = graph.read().await;
+        matches!(
+            graph.status().status,
+            Some(job_status::Status::Successful(_) | job_status::Status::Failed(_))
+        )
+    }
+
+    /// Ends the planning of a job, and returns whether it was cancelled in the
+    /// meantime.
+    fn finish_planning(&self, job_id: &JobId) -> bool {
+        self.planning_jobs
+            .remove(job_id)
+            .is_some_and(|(_, job)| job.cancelled.load(Ordering::SeqCst))
     }
 
     /// Offers the vcores an aborted job gave back to the jobs waiting for
@@ -195,6 +246,13 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>
         tx_event: &mpsc::Sender<QueryStageSchedulerEvent>,
         _rx_event: &mpsc::Receiver<QueryStageSchedulerEvent>,
     ) -> Result<()> {
+        if let QueryStageSchedulerEvent::JobCancel(job_id) = &event
+            && self.awaits_final_event(job_id).await
+        {
+            info!("Not cancelling job {job_id}: it has already ended");
+            return Ok(());
+        }
+
         #[cfg(feature = "rest-api")]
         self.record_event_log(&event).await;
 
@@ -486,6 +544,19 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         admission: Admission,
         event_sender: EventSender<QueryStageSchedulerEvent>,
     ) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let planning = PlanningJob {
+            job_name: job_name.clone(),
+            queued_at,
+            subscriber: subscriber.clone(),
+            cancelled: Arc::clone(&cancelled),
+        };
+        if self.cancelled_before_planning.remove(&job_id).is_some() {
+            info!("Not planning job {job_id}: it was cancelled");
+            planning.cancel(&job_id);
+            return;
+        }
+
         info!("Job queued: [{job_id}]");
 
         if let Err(e) = self
@@ -496,6 +567,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
             error!("Fail to queue job {job_id} due to {e:?}");
             return;
         }
+        self.planning_jobs.insert(job_id.clone(), planning);
 
         // A push client learns its job id from the first status it gets, and
         // needs it to cancel the job. Planning and the first task can take a
@@ -542,17 +614,18 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
 
                 // this is a corner case, as most of job status changes are handled in
                 // job state, after job is submitted to job state
-                if let Some(subscriber) = subscriber {
-                    notify_planning_failed(
-                        &subscriber,
-                        &job_id,
-                        job_name,
-                        error,
-                        queued_at,
-                    );
+                if !cancelled.load(Ordering::SeqCst) {
+                    if let Some(subscriber) = subscriber {
+                        notify_planning_failed(
+                            &subscriber,
+                            &job_id,
+                            job_name,
+                            error,
+                            queued_at,
+                        );
+                    }
+                    error!("{}", fail_message);
                 }
-
-                error!("{}", fail_message);
                 QueryStageSchedulerEvent::JobPlanningFailed {
                     job_id,
                     fail_message,
@@ -579,6 +652,17 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         submitted_at: u64,
         event_sender: EventSender<QueryStageSchedulerEvent>,
     ) -> Result<()> {
+        if self.finish_planning(&job_id) {
+            #[cfg(feature = "rest-api")]
+            self.record_event_log(&QueryStageSchedulerEvent::JobCancel(job_id.clone()))
+                .await;
+            if let Err(e) = self.abort_job(&job_id, "Cancelled".to_owned()).await {
+                error!("Fail to cancel job {job_id} due to {e:?}");
+            }
+            self.state.clean_up_failed_job(job_id);
+            return self.revive_after_abort(&event_sender).await;
+        }
+
         self.metrics_collector
             .record_submitted(&job_id, queued_at, submitted_at);
 
@@ -606,6 +690,12 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         failed_at: u64,
         event_sender: EventSender<QueryStageSchedulerEvent>,
     ) {
+        // The cancellation has already ended the job.
+        if self.finish_planning(&job_id) {
+            debug!("Planning of cancelled job {job_id} ended: {fail_message}");
+            return;
+        }
+
         self.metrics_collector
             .record_failed(&job_id, queued_at, failed_at);
 
@@ -724,21 +814,35 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         if active && let Err(e) = self.abort_job(&job_id, "Cancelled".to_owned()).await {
             error!("Fail to cancel job {job_id} due to {e:?}");
         }
+        // While a job is planned, only `finish_planning` can tell whether it
+        // went on to run.
+        let planning = !active
+            && self
+                .planning_jobs
+                .get(&job_id)
+                .inspect(|job| job.cancel(&job_id))
+                .is_some();
         // A held job was never submitted, so `abort_job` cannot end it.
         self.state
             .on_job_terminal(&job_id, JobEnd::Cancelled, &event_sender)
             .await;
-        // A job still being planned leaves the queue here, and is refused when
-        // its planning ends and it is no longer queued.
-        let planning = !active
+        let queued = !active
             && task_manager
                 .fail_unscheduled_job(&job_id, "Cancelled".to_owned())
                 .await
                 .is_ok();
-        // The client may still be reading the results of a job that had already
-        // ended.
-        if active || planning {
+        if queued && !planning {
+            self.cancelled_before_planning.insert(job_id.clone());
+        }
+        if active || queued {
             self.state.clean_up_failed_job(job_id);
+        } else {
+            // A held job has no data to delete. A job that had already ended
+            // may have results a client is still reading.
+            task_manager.clean_up_job_delayed(
+                job_id,
+                self.config.finished_job_state_clean_up_interval_seconds,
+            );
         }
         self.revive_after_abort(&event_sender).await
     }
@@ -1017,22 +1121,176 @@ fn notify(subscriber: &JobStatusSubscriber, job_status: JobStatus) {
 mod tests {
     use crate::cluster::JobStateEvent;
     use crate::config::{SchedulerConfig, WorkAvailableReason};
+    use crate::scheduler_server::event::{QueryStageSchedulerEvent, SubmitPlan};
     use crate::test_utils::{
-        SchedulerTest, TestMetricsCollector, aggregation_logical_plan, await_condition,
-        executor_registration, static_session_config, successful_task_status,
-        test_cluster_context, test_scheduler_server,
+        MetricEvent, SchedulerTest, TestMetricsCollector, aggregation_logical_plan,
+        await_condition, executor_registration, static_session_config,
+        successful_task_status, test_cluster_context, test_scheduler_server,
     };
-    use ballista_core::BALLISTA_PROTOCOL_VERSION;
     use ballista_core::config::TaskSchedulingPolicy;
     use ballista_core::error::Result;
     use ballista_core::serde::protobuf::job_status;
     use ballista_core::serde::protobuf::scheduler_grpc_server::SchedulerGrpc;
     use ballista_core::serde::protobuf::{ExecutorRegistration, PollWorkParams};
+    use ballista_core::{BALLISTA_PROTOCOL_VERSION, JobId};
 
+    use datafusion::arrow::datatypes::{Schema, SchemaRef};
+    use datafusion::catalog::Session;
+    use datafusion::datasource::empty::EmptyTable;
+    use datafusion::datasource::{TableProvider, TableType, provider_as_source};
+    use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
+    use datafusion::physical_plan::ExecutionPlan;
     use futures::StreamExt;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use tokio::sync::Semaphore;
     use tonic::Request;
+
+    /// A table whose scan is only planned once it gets a permit.
+    #[derive(Debug)]
+    struct SlowToPlan {
+        started: Arc<Semaphore>,
+        permits: Arc<Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for SlowToPlan {
+        fn schema(&self) -> SchemaRef {
+            Arc::new(Schema::empty())
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            self.started.add_permits(1);
+            self.permits.acquire().await.unwrap().forget();
+            EmptyTable::new(self.schema())
+                .scan(state, projection, filters, limit)
+                .await
+        }
+    }
+
+    async fn push_staged_test() -> Result<(SchedulerTest, Arc<TestMetricsCollector>)> {
+        let metrics = Arc::new(TestMetricsCollector::default());
+        let config = SchedulerConfig::default()
+            .with_scheduler_policy(TaskSchedulingPolicy::PushStaged);
+        let test = SchedulerTest::new(config, metrics.clone(), 1, 1, None).await?;
+        Ok((test, metrics))
+    }
+
+    /// Waits until the event loop has handled every event posted so far.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// The client hears of the cancellation while the job is still being
+    /// planned. The job never runs, and counts as cancelled, not as failed.
+    #[tokio::test]
+    async fn cancelling_a_job_while_it_is_planned_ends_it_once() -> Result<()> {
+        let (started, permits) =
+            (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let table = Arc::new(SlowToPlan {
+            started: started.clone(),
+            permits: permits.clone(),
+        });
+        let plan: LogicalPlan =
+            LogicalPlanBuilder::scan("slow", provider_as_source(table), None)?.build()?;
+        let (test, metrics) = push_staged_test().await?;
+        let (tx, mut statuses) = tokio::sync::mpsc::channel(16);
+        let job_id = test
+            .scheduler
+            .submit_job("", test.ctx().await?, &plan, Some(tx))
+            .await?;
+        started.acquire().await.unwrap().forget();
+
+        test.cancel(&job_id).await?;
+        let queued = statuses.recv().await.unwrap();
+        assert!(matches!(queued.status, Some(job_status::Status::Queued(_))));
+        let wait = Duration::from_secs(5);
+        let ended = tokio::time::timeout(wait, statuses.recv()).await;
+        let Some(job_status::Status::Failed(failed)) = ended.unwrap().unwrap().status
+        else {
+            panic!("the client should be told that the job failed");
+        };
+        assert_eq!(failed.error, "Cancelled");
+
+        permits.add_permits(1);
+        settle().await;
+        assert!(!test.is_active(&job_id));
+        assert_eq!(test.pending_job_number(), 0);
+        assert!(statuses.try_recv().is_err());
+        assert!(matches!(
+            metrics.job_events(&job_id).as_slice(),
+            [MetricEvent::Cancelled(_)]
+        ));
+        Ok(())
+    }
+
+    /// A query released from waiting on a cache is queued again by an event
+    /// that a cancellation can overtake.
+    #[tokio::test]
+    async fn a_job_cancelled_before_its_queued_event_never_runs() -> Result<()> {
+        let (test, metrics) = push_staged_test().await?;
+        let job_id = JobId::from("released");
+        test.scheduler
+            .state
+            .task_manager
+            .queue_job(&job_id, "", 0)?;
+        test.cancel(&job_id).await?;
+        test.post_scheduler_event(QueryStageSchedulerEvent::JobQueued {
+            job_id: job_id.clone(),
+            job_name: String::new(),
+            session_ctx: test.ctx().await?,
+            plan: Box::new(SubmitPlan::Logical(aggregation_logical_plan(2))),
+            queued_at: 0,
+            subscriber: None,
+            admission: test.scheduler.admit()?,
+        })
+        .await?;
+        settle().await;
+
+        assert!(!test.is_active(&job_id));
+        assert_eq!(test.pending_job_number(), 0);
+        assert!(matches!(
+            metrics.job_events(&job_id).as_slice(),
+            [MetricEvent::Cancelled(_)]
+        ));
+        Ok(())
+    }
+
+    /// The cancellation is handled between a job's last task status and the
+    /// event that ends the job.
+    #[tokio::test]
+    async fn cancelling_a_job_that_has_just_succeeded_changes_nothing() -> Result<()> {
+        let (mut test, metrics) = push_staged_test().await?;
+        let table =
+            provider_as_source(Arc::new(EmptyTable::new(Arc::new(Schema::empty()))));
+        let plan = LogicalPlanBuilder::scan("one_stage", table, None)?.build()?;
+        let job_id = test.submit("", &plan).await?;
+        // Both events are posted before the event loop gets to run.
+        test.tick().await?;
+        test.cancel(&job_id).await?;
+        settle().await;
+
+        let status = test.job_status(&job_id).await?.unwrap();
+        assert!(
+            matches!(status.status, Some(job_status::Status::Successful(_))),
+            "{status:?}"
+        );
+        assert!(matches!(
+            metrics.job_events(&job_id).as_slice(),
+            [MetricEvent::Submitted(..), MetricEvent::Completed(..)]
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_pending_job_metric() -> Result<()> {

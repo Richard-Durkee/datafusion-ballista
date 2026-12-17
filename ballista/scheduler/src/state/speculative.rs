@@ -173,10 +173,13 @@ pub(crate) fn without_single_task_jobs(
 
 /// Whether `graph` has work that waits for vcores once every free one has been
 /// offered to it. A resolved stage counts: it is only left resolved when the
-/// vcores ran out before the pass reached it.
+/// vcores ran out before the pass reached it. A pipelined job is placed as a
+/// whole instead.
 fn waits_for_vcores(graph: &dyn ExecutionGraph) -> bool {
+    if let Some(pipelined) = graph.as_pipelined() {
+        return pipelined.awaits_placement();
+    }
     graph.available_tasks() > 0
-        || graph.as_pipelined().is_some_and(|g| g.awaits_placement())
         || graph
             .stages()
             .values()
