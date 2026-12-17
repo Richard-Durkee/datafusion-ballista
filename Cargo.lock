@@ -1125,6 +1125,7 @@ dependencies = [
  "prost",
  "rand 0.10.5",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-stream",

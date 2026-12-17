@@ -21,8 +21,9 @@
 //! strings. Using a bare `String`/`&str` for all of them means the compiler
 //! cannot tell, for example, a job id from a job name even though confusing the
 //! two is an easy mistake. The newtypes in this module make those
-//! values distinct at the type level while remaining as cheap as the `String`
-//! they wrap.
+//! values distinct at the type level. The string is shared, so cloning an id
+//! copies a pointer. The scheduler keeps an id in every shuffle location, of
+//! which one job can have millions.
 //!
 //! Each id derives the trait set Ballista relies on:
 //! - hashing/equality/ordering so the ids work as map and set keys,
@@ -46,22 +47,22 @@
 //! requires_job_id(JobName::new("oops"));
 //! ```
 
-/// Defines a transparent newtype wrapping a [`String`], with the full set of
+/// Defines a newtype over a shared string, with the full set of
 /// conversions and trait impls Ballista needs for an identifier.
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
         #[derive(
             Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord,
-            serde::Serialize, serde::Deserialize,
+            serde::Deserialize,
         )]
-        #[serde(transparent)]
-        pub struct $name(String);
+        #[serde(from = "String")]
+        pub struct $name(std::sync::Arc<str>);
 
         impl $name {
             #[doc = concat!("Creates a new `", stringify!($name), "` from anything convertible into a `String`.")]
             pub fn new(s: impl Into<String>) -> Self {
-                Self(s.into())
+                Self(s.into().into())
             }
 
             #[doc = concat!("Returns the underlying string of this `", stringify!($name), "`.")]
@@ -69,9 +70,9 @@ macro_rules! string_id {
                 &self.0
             }
 
-            #[doc = concat!("Consumes the `", stringify!($name), "`, returning the owned inner `String`.")]
+            #[doc = concat!("Consumes the `", stringify!($name), "`, returning its string as an owned `String`.")]
             pub fn into_inner(self) -> String {
-                self.0
+                self.0.as_ref().to_owned()
             }
         }
 
@@ -83,19 +84,28 @@ macro_rules! string_id {
 
         impl From<String> for $name {
             fn from(s: String) -> Self {
-                Self(s)
+                Self(s.into())
             }
         }
 
         impl From<&str> for $name {
             fn from(s: &str) -> Self {
-                Self(s.to_owned())
+                Self(s.into())
             }
         }
 
         impl From<$name> for String {
             fn from(value: $name) -> Self {
-                value.0
+                value.into_inner()
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
             }
         }
 
@@ -140,6 +150,20 @@ mod tests {
         let mut map: HashMap<JobId, u32> = HashMap::new();
         map.insert(JobId::new("job-123"), 7);
         assert_eq!(map.get("job-123"), Some(&7));
+    }
+
+    #[test]
+    fn clones_share_the_string() {
+        let id = JobId::new("job-123");
+        assert!(std::ptr::eq(id.as_str(), id.clone().as_str()));
+    }
+
+    #[test]
+    fn serializes_as_a_plain_string() {
+        let json = serde_json::to_string(&JobId::new("job-123")).unwrap();
+        assert_eq!(json, r#""job-123""#);
+        let id: JobId = serde_json::from_str(&json).unwrap();
+        assert_eq!(id, JobId::new("job-123"));
     }
 
     #[test]
