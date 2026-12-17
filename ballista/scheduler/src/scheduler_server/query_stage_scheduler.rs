@@ -608,6 +608,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> QueryStageSchedul
         {
             error!("Fail to invoke fail_unscheduled_job for job {job_id} due to {e:?}");
         }
+        // The job never ran, so executors hold no data for it. Only its
+        // status needs removing from the job state.
+        self.state.task_manager.clean_up_job_delayed(
+            job_id,
+            self.state
+                .config
+                .finished_job_state_clean_up_interval_seconds,
+        );
     }
 
     async fn on_job_finished(
