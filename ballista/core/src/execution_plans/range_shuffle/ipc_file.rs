@@ -500,7 +500,8 @@ mod tests {
         let as_stream = dir.path().join("stream.arrow");
         let batches = vec![key_payload_batch(&[1, 2, 3])];
 
-        tokio::runtime::Runtime::new()
+        tokio::runtime::Builder::new_current_thread()
+            .build()
             .unwrap()
             .block_on(write_batches(&as_file, batches.clone()));
 

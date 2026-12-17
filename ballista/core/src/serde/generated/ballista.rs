@@ -2334,6 +2334,7 @@ impl SketchType {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod scheduler_grpc_client {
     #![allow(
         unused_variables,
@@ -2778,6 +2779,7 @@ pub mod scheduler_grpc_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod scheduler_grpc_server {
     #![allow(
         unused_variables,
@@ -3596,6 +3598,7 @@ pub mod scheduler_grpc_server {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod executor_grpc_client {
     #![allow(
         unused_variables,
@@ -3818,6 +3821,7 @@ pub mod executor_grpc_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod executor_grpc_server {
     #![allow(
         unused_variables,

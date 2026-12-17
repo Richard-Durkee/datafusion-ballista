@@ -34,19 +34,26 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, RecordBatchStream, metrics};
 use futures::StreamExt;
-use log::{error, info, warn};
+#[cfg(feature = "grpc")]
+use log::info;
+use log::{error, warn};
 use std::any::Any;
 use std::borrow::Cow;
 use std::future::Future;
 use std::io::BufWriter;
+#[cfg(feature = "grpc")]
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs::File, pin::Pin};
+#[cfg(feature = "grpc")]
 use tokio::net::TcpSocket;
+#[cfg(feature = "grpc")]
 use tonic::codegen::StdError;
+#[cfg(feature = "grpc")]
 use tonic::transport::server::TcpIncoming;
+#[cfg(feature = "grpc")]
 use tonic::transport::{Channel, Endpoint, Error, Server};
 
 /// Retry an async operation up to `retries` times after its initial attempt.
@@ -389,6 +396,7 @@ pub async fn collect_stream(
     Ok(batches)
 }
 
+#[cfg(feature = "grpc")]
 /// Creates a gRPC client connection with the specified configuration.
 pub async fn create_grpc_client_connection<D>(
     dst: D,
@@ -414,6 +422,7 @@ where
     endpoint.connect().await
 }
 
+#[cfg(feature = "grpc")]
 /// Creates a gRPC client endpoint (without connecting) for customization.
 /// This is typically used when TLS or other custom configuration is needed.
 /// If `config` is provided, standard timeout and keepalive settings are applied.
@@ -458,6 +467,7 @@ pub fn tcp_keepalive(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+#[cfg(feature = "grpc")]
 /// Wraps a pre-bound listener so tonic applies the same TCP_NODELAY and
 /// keepalive that [`create_grpc_server`] would set.
 ///
@@ -474,6 +484,7 @@ pub fn tcp_incoming_from_listener(
         .with_keepalive(tcp_keepalive(config.tcp_keepalive_seconds))
 }
 
+#[cfg(feature = "grpc")]
 /// Creates a gRPC server builder with the specified configuration.
 pub fn create_grpc_server(config: &GrpcServerConfig) -> Server {
     Server::builder()
@@ -496,6 +507,7 @@ pub fn create_grpc_server(config: &GrpcServerConfig) -> Server {
         )))
 }
 
+#[cfg(feature = "grpc")]
 /// Binds a gRPC server's listening socket, for use with tonic's
 /// `serve_with_incoming` / `serve_with_incoming_shutdown`. Unlike tonic's
 /// `serve`, which binds lazily inside the future it returns, the socket is
@@ -783,6 +795,7 @@ impl std::fmt::Display for ShutdownSignal {
     }
 }
 
+#[cfg(feature = "grpc")]
 /// Completes when the platform asks the process to terminate: SIGTERM on Unix,
 /// and Ctrl-Break or closing the console on Windows. Other platforms never
 /// complete.
@@ -820,6 +833,7 @@ pub async fn terminate_signal() -> std::io::Result<()> {
     std::future::pending().await
 }
 
+#[cfg(feature = "grpc")]
 /// Completes on Ctrl-C or [`terminate_signal`], saying which arrived.
 ///
 /// If a signal can't be listened for, that branch never completes, rather than
@@ -1006,6 +1020,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "grpc")]
     #[test]
     fn test_create_grpc_client_endpoint_with_config() {
         let config = GrpcClientConfig {
@@ -1024,6 +1039,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    #[cfg(feature = "grpc")]
     #[test]
     fn test_create_grpc_client_endpoint_invalid_url() {
         let result = create_grpc_client_endpoint("not a valid url", None);
@@ -1039,6 +1055,7 @@ mod tests {
     /// The point of binding up front is that the port is reachable before
     /// anything is served on it, so a peer told to connect back cannot arrive
     /// too early.
+    #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn test_create_grpc_server_incoming_binds_eagerly() {
         let incoming = create_grpc_server_incoming(
@@ -1056,6 +1073,7 @@ mod tests {
 
     /// Binding eagerly means a port conflict surfaces here, as an error, rather
     /// than later inside the spawned server task.
+    #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn test_create_grpc_server_incoming_port_in_use() {
         let first = create_grpc_server_incoming(
@@ -1107,7 +1125,7 @@ mod tests {
 
     /// Sends SIGTERM to this process once `signal` is listening, and returns
     /// what `signal` completed with.
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "grpc"))]
     async fn after_sigterm<T>(signal: impl Future<Output = T>) -> T {
         let mut signal = Box::pin(signal);
         // The first poll registers the listener, so the signal can't arrive
@@ -1123,12 +1141,14 @@ mod tests {
             .expect("the signal must arrive")
     }
 
+    #[cfg(feature = "grpc")]
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_completes_the_terminate_signal() {
         assert!(after_sigterm(terminate_signal()).await.is_ok());
     }
 
+    #[cfg(feature = "grpc")]
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_is_reported_as_the_shutdown_signal() {

@@ -40,8 +40,10 @@
 //! different. Schedulers and executors are upgraded together, so it can change
 //! in any release.
 
+#[cfg(feature = "grpc")]
 use tonic::metadata::{MetadataMap, MetadataValue};
 
+#[cfg(feature = "grpc")]
 use crate::BALLISTA_VERSION;
 
 /// gRPC metadata key that carries a Ballista version between a client and a
@@ -85,6 +87,7 @@ pub fn check_compatibility(
 
 /// Adds this build's [`BALLISTA_VERSION`] to `metadata` as
 /// [`BALLISTA_VERSION_HEADER`].
+#[cfg(feature = "grpc")]
 pub fn insert_version_header(metadata: &mut MetadataMap) {
     metadata.insert(
         BALLISTA_VERSION_HEADER,
@@ -93,6 +96,7 @@ pub fn insert_version_header(metadata: &mut MetadataMap) {
 }
 
 /// Returns the version a peer sent in [`BALLISTA_VERSION_HEADER`], if any.
+#[cfg(feature = "grpc")]
 pub fn version_from_metadata(metadata: &MetadataMap) -> Option<&str> {
     metadata
         .get(BALLISTA_VERSION_HEADER)

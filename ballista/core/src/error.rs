@@ -54,8 +54,10 @@ pub enum BallistaError {
     /// I/O operation error.
     IoError(io::Error),
     /// gRPC transport error.
+    #[cfg(feature = "grpc")]
     TonicError(tonic::transport::Error),
     /// gRPC status error.
+    #[cfg(feature = "grpc")]
     GrpcError(Box<tonic::Status>),
     /// gRPC connection failure.
     GrpcConnectionError(String),
@@ -144,12 +146,14 @@ impl From<io::Error> for BallistaError {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl From<tonic::transport::Error> for BallistaError {
     fn from(e: tonic::transport::Error) -> Self {
         BallistaError::TonicError(e)
     }
 }
 
+#[cfg(feature = "grpc")]
 impl From<tonic::Status> for BallistaError {
     fn from(e: tonic::Status) -> Self {
         BallistaError::GrpcError(Box::new(e))
@@ -193,7 +197,9 @@ impl Display for BallistaError {
             }
             BallistaError::SqlError(desc) => write!(f, "SQL error: {desc}"),
             BallistaError::IoError(desc) => write!(f, "IO error: {desc}"),
+            #[cfg(feature = "grpc")]
             BallistaError::TonicError(desc) => write!(f, "Tonic error: {desc}"),
+            #[cfg(feature = "grpc")]
             BallistaError::GrpcError(desc) => write!(f, "Grpc error: {desc}"),
             BallistaError::GrpcConnectionError(desc) => {
                 write!(f, "Grpc connection error: {desc}")

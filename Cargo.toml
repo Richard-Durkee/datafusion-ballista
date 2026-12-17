@@ -59,7 +59,7 @@ clap = { version = "4.6", features = ["derive", "cargo"] }
 # Keep these as minor-version requirements rather than exact patch pins so a
 # DataFusion patch release can be picked up with a lockfile bump alone.
 # Cargo.lock records the exact patch version CI builds against.
-datafusion = "56"
+datafusion = { version = "56", default-features = false }
 datafusion-cli = "56"
 datafusion-functions-aggregate-common = "56"
 datafusion-proto = "56"

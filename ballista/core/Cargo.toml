@@ -34,17 +34,41 @@ exclude = ["*.proto"]
 [features]
 arrow-ipc-optimizations = []
 build-binary = ["clap", "lru", "object_store"]
-default = ["arrow-ipc-optimizations"]
+# The rest of DataFusion's default features, such as compression codecs and
+# recursion protection, which need C libraries or `mmap`.
+datafusion-default-features = ["datafusion/default"]
+default = ["arrow-ipc-optimizations", "datafusion-default-features", "grpc"]
 # Used for testing ONLY: causes all values to hash to the same value (test for collisions)
 force_hash_collisions = ["datafusion/force_hash_collisions"]
+# gRPC and Arrow Flight clients and servers. Without it the crate builds for
+# targets with no sockets or threads, for running tasks in a sandbox.
+grpc = [
+    "dep:arrow-flight",
+    "dep:tonic",
+    "dep:tonic-prost",
+    "tokio/net",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+    "tokio-stream/net",
+]
 utoipa = ["dep:utoipa"]
 
 [dependencies]
-arrow-flight = { workspace = true }
+arrow-flight = { workspace = true, optional = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, optional = true }
-datafusion = { workspace = true }
+datafusion = { workspace = true, features = [
+    "crypto_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "nested_expressions",
+    "parquet",
+    "regex_expressions",
+    "sql",
+    "string_expressions",
+    "unicode_expressions",
+] }
 datafusion-proto = { workspace = true }
 datafusion-proto-common = { workspace = true }
 datasketches = { workspace = true }
@@ -57,10 +81,10 @@ pastey = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-stream = { workspace = true, features = ["net"] }
-tonic = { workspace = true }
-tonic-prost = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
 url = { workspace = true }
 utoipa = { workspace = true, optional = true }
 uuid = { workspace = true }

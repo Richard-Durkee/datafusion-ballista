@@ -68,9 +68,20 @@ macro_rules! assert_plan {
 }
 
 /// Client utilities for connecting to Ballista schedulers.
+#[cfg(feature = "grpc")]
 pub mod client;
 /// Connection pool for reusing `BallistaClient` instances across requests.
+#[cfg(feature = "grpc")]
 pub mod client_pool;
+#[cfg(not(feature = "grpc"))]
+/// Without the `grpc` feature there are no network clients to pool.
+pub mod client_pool {
+    use std::fmt::Debug;
+
+    /// Stand-in for the pool of executor clients. Nothing implements it, so
+    /// readers built without the `grpc` feature never hold one.
+    pub trait BallistaClientPool: Send + Sync + Debug {}
+}
 /// Configuration options and settings for Ballista components.
 pub mod config;
 /// Error types and result definitions for Ballista operations.
@@ -92,12 +103,14 @@ pub mod object_store;
 /// Ballista-specific logical optimizer rules.
 pub mod optimizer;
 /// Query planning utilities for distributed execution.
+#[cfg(feature = "grpc")]
 pub mod planner;
 /// Runtime registry for codec and function registration.
 pub mod registry;
 /// Serialization and deserialization for Ballista messages and plans.
 pub mod serde;
 /// Serves partition fetches over Arrow Flight.
+#[cfg(feature = "grpc")]
 pub mod serving;
 /// Graceful shutdown coordination for long-running server components.
 pub mod shutdown;

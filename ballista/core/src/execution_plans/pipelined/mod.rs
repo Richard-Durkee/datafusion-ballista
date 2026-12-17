@@ -35,5 +35,5 @@ pub use reader::PipelinedShuffleReaderExec;
 pub use registry::{OpenPartition, PipelinedRegistry};
 pub use writer::PipelinedShuffleWriterExec;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc"))]
 mod tests;

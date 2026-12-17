@@ -21,7 +21,9 @@
 pub mod broadcast_cache;
 mod buffer;
 mod chaos_exec;
+#[cfg(feature = "grpc")]
 mod distributed_explain_analyze;
+#[cfg(feature = "grpc")]
 mod distributed_query;
 mod ordered_range_repartition;
 mod partition_id_repartition;
@@ -51,9 +53,11 @@ use std::path::{Path, PathBuf};
 pub use buffer::{BufferExec, BufferMode};
 pub use chaos_exec::ChaosExec;
 use datafusion::common::exec_err;
+#[cfg(feature = "grpc")]
 pub use distributed_explain_analyze::{
     DistributedExplainAnalyzeExec, format_metrics_as_record_batch,
 };
+#[cfg(feature = "grpc")]
 pub use distributed_query::{
     DistributedQueryExec, SchedulerClient, execute_physical_plan, execute_query_params,
     poll_job_until_successful,

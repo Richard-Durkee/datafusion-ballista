@@ -38,9 +38,12 @@ use futures::StreamExt;
 use log::debug;
 
 use super::registry::PipelinedRegistry;
-use crate::client_pool::{BallistaClientPool, SharedClient};
+use crate::client_pool::BallistaClientPool;
+#[cfg(feature = "grpc")]
+use crate::client_pool::SharedClient;
 use crate::config::{BallistaConfig, HTTP2_MAX_WINDOW_BYTES};
 use crate::error::BallistaError;
+#[cfg(feature = "grpc")]
 use crate::execution_plans::shuffle_reader::new_ballista_client;
 use crate::extension::{BallistaConfigGrpcEndpoint, SessionConfigExt};
 use crate::serde::scheduler::{PipelinedPartitionLocation, TaskKey};
@@ -418,6 +421,7 @@ async fn open_remote(
 /// One attempt at [`open_remote`]. A shared connection that fails is
 /// discarded from the pool, so the next stream to open on it, here or in any
 /// other task, connects again.
+#[cfg(feature = "grpc")]
 async fn open_remote_once(
     location: &PipelinedPartitionLocation,
     registration_timeout: Duration,
@@ -447,4 +451,19 @@ async fn open_remote_once(
                 shared.discard();
             }
         })
+}
+
+/// Without the `grpc` feature there is no client to open the stream with.
+#[cfg(not(feature = "grpc"))]
+async fn open_remote_once(
+    location: &PipelinedPartitionLocation,
+    _registration_timeout: Duration,
+    _grpc_config: &GrpcClientConfig,
+    _customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
+    _client_pool: Option<Arc<dyn BallistaClientPool>>,
+) -> std::result::Result<SendableRecordBatchStream, BallistaError> {
+    Err(BallistaError::General(format!(
+        "can't open pipelined stream from executor {}: ballista-core was built without the `grpc` feature",
+        location.executor_meta.id
+    )))
 }

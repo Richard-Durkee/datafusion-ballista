@@ -31,35 +31,52 @@ use crate::config::{
     BallistaConfig, ExecutionMode,
 };
 use crate::execution_plans::plan_algebra::PartitionSliceableResolver;
+#[cfg(feature = "grpc")]
 use crate::planner::BallistaQueryPlanner;
 use crate::serde::protobuf::KeyValuePair;
 use crate::serde::{BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec};
 use crate::utils::redact_config_value;
 use datafusion::common::DFSchemaRef;
-use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionState};
+use datafusion::execution::context::{QueryPlanner, SessionConfig};
+#[cfg(feature = "grpc")]
+use datafusion::execution::context::SessionState;
+#[cfg(feature = "grpc")]
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+#[cfg(feature = "grpc")]
 use datafusion::execution::session_state::{CacheFactory, SessionStateBuilder};
 use datafusion::functions::all_default_functions;
 use datafusion::functions_aggregate::all_default_aggregate_functions;
 use datafusion::functions_nested::all_default_nested_functions;
 use datafusion::functions_window::all_default_window_functions;
 use datafusion::logical_expr::{AggregateUDF, ScalarUDF, WindowUDF};
-use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNodeCore};
+#[cfg(feature = "grpc")]
+use datafusion::logical_expr::Extension;
 use datafusion::prelude::Expr;
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+#[cfg(feature = "grpc")]
 use datafusion_proto::protobuf::LogicalPlanNode;
+#[cfg(feature = "grpc")]
 use std::collections::HashMap;
+#[cfg(feature = "grpc")]
 use std::error::Error;
 use std::sync::Arc;
+#[cfg(feature = "grpc")]
 use tonic::codegen::http::HeaderName;
+#[cfg(feature = "grpc")]
 use tonic::metadata::MetadataMap;
+#[cfg(feature = "grpc")]
 use tonic::service::Interceptor;
+#[cfg(feature = "grpc")]
 use tonic::transport::Endpoint;
+#[cfg(feature = "grpc")]
 use tonic::{Request, Status};
+#[cfg(feature = "grpc")]
 use uuid::Uuid;
 
 /// Type alias for the endpoint override function used in gRPC client configuration
+#[cfg(feature = "grpc")]
 pub type EndpointOverrideFn =
     Arc<dyn Fn(Endpoint) -> Result<Endpoint, Box<dyn Error + Send + Sync>> + Send + Sync>;
 
@@ -102,6 +119,7 @@ pub fn scalar_functions_with_config(
 
 /// Provides methods which adapt [SessionState]
 /// for Ballista usage
+#[cfg(feature = "grpc")]
 pub trait SessionStateExt {
     /// Setups new [SessionState] for ballista usage
     ///
@@ -275,12 +293,15 @@ pub trait SessionConfigExt {
     fn with_ballista_reuse_exchange_enabled(self, enabled: bool) -> Self;
 
     /// Set user defined metadata keys in Ballista gRPC requests
+    #[cfg(feature = "grpc")]
     fn with_ballista_grpc_metadata(self, metadata: HashMap<String, String>) -> Self;
 
     /// Get a `tonic` interceptor configured to decorate the provided metadata keys
+    #[cfg(feature = "grpc")]
     fn ballista_grpc_interceptor(&self) -> Arc<BallistaGrpcMetadataInterceptor>;
 
     /// Set a custom endpoint override function for gRPC client endpoint configuration
+    #[cfg(feature = "grpc")]
     fn with_ballista_override_create_grpc_client_endpoint(
         self,
         override_f: EndpointOverrideFn,
@@ -369,6 +390,7 @@ pub trait SessionConfigHelperExt {
     fn ballista_restricted_configuration(self) -> Self;
 }
 
+#[cfg(feature = "grpc")]
 impl SessionStateExt for SessionState {
     fn new_ballista_state(
         scheduler_url: String,
@@ -618,16 +640,19 @@ impl SessionConfigExt for SessionConfig {
             .map(|c| c.planner())
     }
 
+    #[cfg(feature = "grpc")]
     fn with_ballista_grpc_metadata(self, metadata: HashMap<String, String>) -> Self {
         let extension = BallistaGrpcMetadataInterceptor::new(metadata);
         self.with_extension(Arc::new(extension))
     }
 
+    #[cfg(feature = "grpc")]
     fn ballista_grpc_interceptor(&self) -> Arc<BallistaGrpcMetadataInterceptor> {
         self.get_extension::<BallistaGrpcMetadataInterceptor>()
             .unwrap_or_default()
     }
 
+    #[cfg(feature = "grpc")]
     fn with_ballista_override_create_grpc_client_endpoint(
         self,
         override_f: Arc<
@@ -969,11 +994,13 @@ impl BallistaQueryPlannerExtension {
 
 /// Wrapper allowing additional metadata keys to be decorated to the scheduler
 /// gRPC request
+#[cfg(feature = "grpc")]
 #[derive(Default, Clone)]
 pub struct BallistaGrpcMetadataInterceptor {
     additional_metadata: HashMap<String, String>,
 }
 
+#[cfg(feature = "grpc")]
 impl BallistaGrpcMetadataInterceptor {
     /// Create a new interceptor with additional metadata
     pub fn new(additional_metadata: HashMap<String, String>) -> Self {
@@ -983,6 +1010,7 @@ impl BallistaGrpcMetadataInterceptor {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl Interceptor for BallistaGrpcMetadataInterceptor {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         if self.additional_metadata.is_empty() {
@@ -1008,11 +1036,13 @@ impl Interceptor for BallistaGrpcMetadataInterceptor {
 
 /// Wrapper for customizing gRPC client endpoint configuration.
 /// This allows configuring TLS, timeouts, and other transport settings.
+#[cfg(feature = "grpc")]
 #[derive(Clone)]
 pub struct BallistaConfigGrpcEndpoint {
     override_f: EndpointOverrideFn,
 }
 
+#[cfg(feature = "grpc")]
 impl BallistaConfigGrpcEndpoint {
     /// Create a new endpoint configuration wrapper with the given override function
     pub fn new(override_f: EndpointOverrideFn) -> Self {
@@ -1028,15 +1058,26 @@ impl BallistaConfigGrpcEndpoint {
     }
 }
 
+/// Without the `grpc` feature there are no gRPC endpoints to configure, so
+/// this is never set.
+#[cfg(not(feature = "grpc"))]
+#[derive(Clone)]
+pub struct BallistaConfigGrpcEndpoint {
+    _private: (),
+}
+
+#[cfg(feature = "grpc")]
 #[derive(Debug)]
 struct BallistaCacheFactory;
 
+#[cfg(feature = "grpc")]
 impl BallistaCacheFactory {
     fn new() -> Self {
         Self {}
     }
 }
 
+#[cfg(feature = "grpc")]
 impl CacheFactory for BallistaCacheFactory {
     fn create(
         &self,
@@ -1128,17 +1169,19 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
 }
 #[cfg(test)]
 mod test {
-    use datafusion::{
-        execution::{SessionState, SessionStateBuilder},
-        prelude::SessionConfig,
-    };
+    #[cfg(feature = "grpc")]
+    use datafusion::execution::SessionState;
+    use datafusion::{execution::SessionStateBuilder, prelude::SessionConfig};
 
     use crate::{
         config::{BALLISTA_EXECUTION_MODE, BALLISTA_JOB_NAME, ExecutionMode},
-        extension::{SessionConfigExt, SessionConfigHelperExt, SessionStateExt},
+        extension::{SessionConfigExt, SessionConfigHelperExt},
     };
+    #[cfg(feature = "grpc")]
+    use crate::extension::SessionStateExt;
 
     // Ballista disables round robin repatriations
+    #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn should_disable_round_robin_repartition() {
         let state =
@@ -1332,6 +1375,7 @@ mod test {
         assert!(config.ballista_execution_mode().is_err());
     }
 
+    #[cfg(feature = "grpc")]
     #[test]
     fn test_ballista_grpc_metadata_interceptor() {
         use std::collections::HashMap;
@@ -1375,6 +1419,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "grpc")]
     #[test]
     fn test_ballista_grpc_metadata_via_session_config() {
         use std::collections::HashMap;
@@ -1405,6 +1450,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "grpc")]
     #[test]
     fn test_ballista_endpoint_override_error_handling() {
         use std::sync::Arc;

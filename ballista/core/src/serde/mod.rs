@@ -21,6 +21,7 @@
 use crate::extension::BallistaCacheNode;
 use crate::{error::BallistaError, serde::scheduler::Action as BallistaAction};
 
+#[cfg(feature = "grpc")]
 use arrow_flight::sql::ProstMessageExt;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
@@ -134,6 +135,7 @@ impl From<&CoalescePlan> for protobuf::CoalescePlan {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl ProstMessageExt for protobuf::Action {
     fn type_url() -> &'static str {
         "type.googleapis.com/arrow.flight.protocol.sql.Action"

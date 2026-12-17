@@ -15,20 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#[cfg(feature = "grpc")]
 use crate::client::BallistaClient;
 use crate::client_pool::BallistaClientPool;
 use crate::error::BallistaError;
 use crate::execution_plans::broadcast_cache::{BroadcastKey, BroadcastReadCache};
 use crate::execution_plans::range_filter::WidenedBound;
+use crate::execution_plans::range_shuffle::{is_ipc_file, open_ipc_file};
+#[cfg(feature = "grpc")]
 use crate::execution_plans::range_shuffle::{
-    SORT_OPTIONS_METADATA, byte_ranges_for, count_record_batches, is_ipc_file,
-    open_ipc_file, schema_message, select_record_batches,
+    SORT_OPTIONS_METADATA, byte_ranges_for, count_record_batches, schema_message,
+    select_record_batches,
 };
 use crate::execution_plans::sort_shuffle::{
     get_index_path, is_sort_shuffle_output, stream_sort_shuffle_partition,
 };
 use crate::extension::{BallistaConfigGrpcEndpoint, SessionConfigExt};
-use crate::serde::scheduler::{PartitionLocation, PartitionStats, ShuffleFileKind};
+use crate::serde::scheduler::{PartitionLocation, PartitionStats};
+#[cfg(feature = "grpc")]
+use crate::serde::scheduler::ShuffleFileKind;
 use crate::utils::{GrpcClientConfig, with_retry};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::error::ArrowError;
@@ -1124,6 +1129,7 @@ fn remote_body_stream(
     Box::pin(RecordBatchStreamAdapter::new(schema, body))
 }
 
+#[cfg(feature = "grpc")]
 pub(crate) async fn new_ballista_client(
     host: &str,
     port: u16,
@@ -1149,6 +1155,7 @@ pub(crate) async fn new_ballista_client(
     .await
 }
 
+#[cfg(feature = "grpc")]
 pub(crate) async fn fetch_partition_remote(
     location: &PartitionLocation,
     config: Arc<GrpcClientConfig>,
@@ -1219,6 +1226,7 @@ pub(crate) async fn fetch_partition_remote(
 ///
 /// Falls back to fetching the whole partition when the source has no index to
 /// search — the answer is the same, only the volume differs.
+#[cfg(feature = "grpc")]
 pub(crate) async fn fetch_range_remote(
     location: &PartitionLocation,
     bound: WidenedBound,
@@ -1261,6 +1269,7 @@ pub(crate) async fn fetch_range_remote(
 }
 
 /// The two-step fetch itself, over an already-connected client.
+#[cfg(feature = "grpc")]
 async fn fetch_ranges_with(
     client: &mut BallistaClient,
     location: &PartitionLocation,
@@ -1334,6 +1343,7 @@ async fn fetch_ranges_with(
 
 /// Report a transport failure as a fetch failure, which is what lets the
 /// scheduler retry the task rather than fail the query.
+#[cfg(feature = "grpc")]
 fn as_fetch_failed(
     metadata: &crate::serde::scheduler::ExecutorEndpoint,
     partition_id: &crate::serde::scheduler::PartitionId,
@@ -1348,6 +1358,39 @@ fn as_fetch_failed(
         ),
         other => other,
     }
+}
+
+/// Without the `grpc` feature there is no client to fetch with.
+#[cfg(not(feature = "grpc"))]
+pub(crate) async fn fetch_partition_remote(
+    location: &PartitionLocation,
+    _config: Arc<GrpcClientConfig>,
+    _prefer_flight: bool,
+    _customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
+    _client_pool: Option<Arc<dyn BallistaClientPool>>,
+) -> result::Result<SendableRecordBatchStream, BallistaError> {
+    Err(remote_fetch_unsupported(location))
+}
+
+/// Without the `grpc` feature there is no client to fetch with.
+#[cfg(not(feature = "grpc"))]
+pub(crate) async fn fetch_range_remote(
+    location: &PartitionLocation,
+    _bound: WidenedBound,
+    _schema: SchemaRef,
+    _config: Arc<GrpcClientConfig>,
+    _customize_endpoint: Option<Arc<BallistaConfigGrpcEndpoint>>,
+    _client_pool: Option<Arc<dyn BallistaClientPool>>,
+) -> result::Result<SendableRecordBatchStream, BallistaError> {
+    Err(remote_fetch_unsupported(location))
+}
+
+#[cfg(not(feature = "grpc"))]
+fn remote_fetch_unsupported(location: &PartitionLocation) -> BallistaError {
+    BallistaError::General(format!(
+        "can't fetch shuffle partition {:?} from executor {}: ballista-core was built without the `grpc` feature",
+        location.partition_id, location.executor_meta.id
+    ))
 }
 
 pub(crate) fn fetch_partition_local(
@@ -1726,6 +1769,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn test_fetch_partitions_error_mapping() -> Result<()> {
         let session_ctx = SessionContext::new();
@@ -1763,6 +1807,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn fetch_partitions_error_path_records_metrics() -> Result<()> {
         // A single remote partition location pointing at a host with no Flight

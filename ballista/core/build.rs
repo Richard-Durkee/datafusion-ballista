@@ -31,6 +31,8 @@ fn main() -> Result<(), String> {
             .extern_path(".datafusion_common", "::datafusion_proto_common")
             .extern_path(".datafusion", "::datafusion_proto::protobuf")
             .protoc_arg("--experimental_allow_proto3_optional")
+            .client_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
+            .server_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
             .compile_protos(&["proto/ballista.proto"], &["proto"])
             .map_err(|e| format!("protobuf compilation failed: {e}"))?;
         std::fs::copy(out.join("ballista.protobuf.rs"), path).unwrap();
