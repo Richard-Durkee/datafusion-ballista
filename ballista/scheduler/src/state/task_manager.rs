@@ -552,6 +552,12 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> TaskManager<T, U>
         Ok(jobs)
     }
 
+    /// Number of finished jobs whose state is still kept.
+    #[cfg(feature = "rest-api")]
+    pub(crate) async fn retained_job_number(&self) -> Result<usize> {
+        Ok(self.state.get_jobs().await?.len())
+    }
+
     /// Get all jobs optionally filtered by status.
     /// When `status` is None, returns all jobs regardless of status.
     pub async fn get_all_jobs(&self) -> Result<Vec<JobOverview>> {

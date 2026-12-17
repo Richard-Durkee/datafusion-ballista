@@ -53,6 +53,14 @@ pub trait SchedulerMetricsCollector: Send + Sync {
     /// to schedule on an executor but cannot be scheduled because no resources are available.
     fn set_pending_tasks_queue_size(&self, value: u64);
 
+    /// Set the bytes the scheduler process has allocated and not yet freed.
+    /// Called before metrics are gathered, if the process accounts for them.
+    fn set_allocated_bytes(&self, _value: usize) {}
+
+    /// Set the number of finished jobs whose state is still kept. Called
+    /// before metrics are gathered.
+    fn set_retained_jobs(&self, _value: usize) {}
+
     /// Gather current metric set that should be returned when calling the scheduler's metrics API
     /// Should return a tuple containing the content of the metric set and the content type (e.g. `application/json`, `text/plain`, etc)
     fn gather_metrics(&self) -> Result<Option<(Vec<u8>, String)>>;

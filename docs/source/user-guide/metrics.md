@@ -32,6 +32,11 @@ When built with it, the scheduler collects and exposes a standard set of Prometh
 - _job_completed_total_ - Counter of completed jobs
 - _job_submitted_total_ - Counter of submitted jobs
 - _pending_task_queue_size_ - Number of pending tasks
+- _scheduler_allocated_bytes_ - Bytes the scheduler process has allocated and not yet freed. It counts what the
+  scheduler asked for, so it is lower than the resident memory of the process. A scheduler embedded in another program
+  reports it only if the program sets `SchedulerConfig::allocated_bytes_source`.
+- _retained_finished_jobs_ - Number of finished jobs whose state is still kept in memory. Jobs are removed after
+  `finished_job_state_clean_up_interval_seconds`, or kept until the scheduler restarts if it is 0.
 
 **NOTE** Currently the histogram buckets for the above metrics are set to reasonable defaults. If the defaults are not
 appropriate for a given use case, the only workaround is to implement a custom `SchedulerMetricsCollector`. In the future

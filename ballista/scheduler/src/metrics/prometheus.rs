@@ -19,18 +19,19 @@ use crate::metrics::SchedulerMetricsCollector;
 use ballista_core::JobId;
 use ballista_core::error::{BallistaError, Result};
 
+use log::warn;
 use once_cell::sync::OnceCell;
 use prometheus::{
     Counter, Gauge, Histogram, Registry, register_counter_with_registry,
     register_gauge_with_registry, register_histogram_with_registry,
 };
 use prometheus::{Encoder, TextEncoder};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 static COLLECTOR: OnceCell<Arc<dyn SchedulerMetricsCollector>> = OnceCell::new();
 
 /// SchedulerMetricsCollector implementation based on Prometheus. By default this will track
-/// 7 metrics:
+/// 9 metrics:
 /// *job_exec_time_seconds* - Histogram of successful job execution time in seconds
 /// *planning_time_ms* - Histogram of job planning time in milliseconds
 /// *job_failed_total* - Counter of failed jobs
@@ -38,6 +39,9 @@ static COLLECTOR: OnceCell<Arc<dyn SchedulerMetricsCollector>> = OnceCell::new()
 /// *job_completed_total* - Counter of completed jobs
 /// *job_submitted_total* - Counter of submitted jobs
 /// *pending_task_queue_size* - Number of pending tasks
+/// *scheduler_allocated_bytes* - Bytes the scheduler process has allocated and not yet freed,
+///   if it accounts for them
+/// *retained_finished_jobs* - Number of finished jobs whose state is still kept in memory
 pub struct PrometheusMetricsCollector {
     registry: Registry,
     execution_time: Histogram,
@@ -47,6 +51,9 @@ pub struct PrometheusMetricsCollector {
     completed: Counter,
     submitted: Counter,
     pending_queue_size: Gauge,
+    allocated_bytes: Gauge,
+    register_allocated_bytes: Once,
+    retained_jobs: Gauge,
 }
 
 impl PrometheusMetricsCollector {
@@ -117,6 +124,23 @@ impl PrometheusMetricsCollector {
             BallistaError::Internal(format!("Error registering metric: {e:?}"))
         })?;
 
+        // Registered on first use, so that a process that does not account for
+        // its allocations does not report 0.
+        let allocated_bytes = Gauge::new(
+            "scheduler_allocated_bytes",
+            "Bytes the scheduler process has allocated and not yet freed",
+        )
+        .map_err(|e| BallistaError::Internal(format!("Error creating metric: {e:?}")))?;
+
+        let retained_jobs = register_gauge_with_registry!(
+            "retained_finished_jobs",
+            "Number of finished jobs whose state is still kept in memory",
+            registry
+        )
+        .map_err(|e| {
+            BallistaError::Internal(format!("Error registering metric: {e:?}"))
+        })?;
+
         Ok(Self {
             registry: registry.clone(),
             execution_time,
@@ -126,6 +150,9 @@ impl PrometheusMetricsCollector {
             completed,
             submitted,
             pending_queue_size,
+            allocated_bytes,
+            register_allocated_bytes: Once::new(),
+            retained_jobs,
         })
     }
 
@@ -166,6 +193,22 @@ impl SchedulerMetricsCollector for PrometheusMetricsCollector {
         self.pending_queue_size.set(value as f64);
     }
 
+    fn set_allocated_bytes(&self, value: usize) {
+        self.register_allocated_bytes.call_once(|| {
+            if let Err(e) = self
+                .registry
+                .register(Box::new(self.allocated_bytes.clone()))
+            {
+                warn!("Error registering scheduler_allocated_bytes: {e:?}");
+            }
+        });
+        self.allocated_bytes.set(value as f64);
+    }
+
+    fn set_retained_jobs(&self, value: usize) {
+        self.retained_jobs.set(value as f64);
+    }
+
     fn gather_metrics(&self) -> Result<Option<(Vec<u8>, String)>> {
         let encoder = TextEncoder::new();
 
@@ -196,6 +239,15 @@ mod tests {
         assert!(content_type.starts_with("text/plain"));
         assert!(text.contains("job_submitted_total 1"), "{text}");
         assert!(text.contains("pending_task_queue_size 3"), "{text}");
+        assert!(!text.contains("scheduler_allocated_bytes"), "{text}");
+
+        collector.set_allocated_bytes(1024);
+        collector.set_allocated_bytes(2048);
+        collector.set_retained_jobs(5);
+        let (buffer, _) = collector.gather_metrics()?.unwrap();
+        let text = String::from_utf8(buffer).unwrap();
+        assert!(text.contains("scheduler_allocated_bytes 2048"), "{text}");
+        assert!(text.contains("retained_finished_jobs 5"), "{text}");
         Ok(())
     }
 }

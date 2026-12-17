@@ -640,7 +640,15 @@ pub async fn get_scheduler_metrics<
 >(
     State(data_server): State<Arc<SchedulerServer<T, U>>>,
 ) -> impl IntoResponse {
-    match data_server.metrics_collector().gather_metrics() {
+    let collector = data_server.metrics_collector();
+    if let Some(source) = &data_server.state.config.allocated_bytes_source {
+        collector.set_allocated_bytes(source());
+    }
+    match data_server.state.task_manager.retained_job_number().await {
+        Ok(jobs) => collector.set_retained_jobs(jobs),
+        Err(e) => tracing::warn!("Error counting the retained jobs: {e}"),
+    }
+    match collector.gather_metrics() {
         Ok(Some((data, content_type))) => Response::builder()
             .header(CONTENT_TYPE, content_type)
             .body(axum::body::Body::from(data))

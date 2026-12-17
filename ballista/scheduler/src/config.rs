@@ -417,6 +417,10 @@ pub struct SchedulerConfig {
     pub no_executors_grace_period_seconds: u64,
     /// [ConfigProducer] override option
     pub override_config_producer: Option<ConfigProducer>,
+    /// Reads the bytes the process has allocated and not yet freed, such as
+    /// [`ballista_core::alloc_accounting::current_balance`]. Only set it when
+    /// the process's global allocator does that accounting.
+    pub allocated_bytes_source: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
     /// [SessionBuilder] override option
     pub override_session_builder: Option<SessionBuilder>,
     /// [PhysicalExtensionCodec] override option
@@ -516,6 +520,7 @@ impl Default for SchedulerConfig {
             // the executor heartbeat interval (see the field doc).
             no_executors_grace_period_seconds: 180,
             override_config_producer: None,
+            allocated_bytes_source: None,
             override_session_builder: None,
             override_logical_codec: None,
             override_physical_codec: None,
@@ -781,6 +786,15 @@ impl SchedulerConfig {
         self
     }
 
+    /// Sets where the bytes allocated by the process are read from.
+    pub fn with_allocated_bytes_source(
+        mut self,
+        source: impl Fn() -> usize + Send + Sync + 'static,
+    ) -> Self {
+        self.allocated_bytes_source = Some(Arc::new(source));
+        self
+    }
+
     /// Sets a custom session builder.
     pub fn with_override_session_builder(
         mut self,
@@ -941,6 +955,7 @@ impl TryFrom<Config> for SchedulerConfig {
             override_config_producer: None,
             override_logical_codec: None,
             override_physical_codec: None,
+            allocated_bytes_source: None,
             override_session_builder: None,
             override_create_grpc_client_endpoint: None,
             partition_sliceable_resolver: None,

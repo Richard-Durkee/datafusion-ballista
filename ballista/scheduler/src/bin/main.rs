@@ -17,6 +17,7 @@
 
 //! Ballista Rust scheduler binary.
 
+use ballista_core::alloc_accounting::{AccountingAllocator, current_balance};
 use ballista_core::config::LogRotationPolicy;
 use ballista_core::error::BallistaError;
 use ballista_core::object_store::{
@@ -30,6 +31,10 @@ use clap::Parser;
 use std::sync::Arc;
 use std::{env, io};
 use tracing_subscriber::EnvFilter;
+
+#[global_allocator]
+static GLOBAL: AccountingAllocator<std::alloc::System> =
+    AccountingAllocator::new(std::alloc::System);
 
 fn main() -> ballista_core::error::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -91,7 +96,8 @@ async fn inner() -> ballista_core::error::Result<()> {
     let config: SchedulerConfig = opt.try_into()?;
     let config = config
         .with_override_config_producer(Arc::new(session_config_with_s3_support))
-        .with_override_session_builder(Arc::new(session_state_with_s3_support));
+        .with_override_session_builder(Arc::new(session_state_with_s3_support))
+        .with_allocated_bytes_source(current_balance);
 
     let cluster = BallistaCluster::new_from_config(&config).await?;
     start_server_with_shutdown(cluster, addr, Arc::new(config), shutdown_signal).await?;
