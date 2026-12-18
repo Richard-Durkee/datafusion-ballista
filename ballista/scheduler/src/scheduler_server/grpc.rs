@@ -242,6 +242,18 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
         {
             info!("Received register executor request for {metadata:?}");
             check_protocol_version(&metadata)?;
+            // Only push-staged executors register this way. A pull-staged
+            // scheduler never pushes tasks, so such an executor would sit idle.
+            if !self.state.config.is_push_staged_scheduling() {
+                error!(
+                    "Rejecting push-staged executor {}: this scheduler uses pull-staged scheduling",
+                    metadata.id
+                );
+                return Err(tonic::Status::failed_precondition(
+                    "push-staged executor cannot register with a pull-staged scheduler; \
+                     start the executor with --task-scheduling-policy pull-staged",
+                ));
+            }
             let metadata = ExecutorMetadata {
                 id: metadata.id,
                 host: metadata
@@ -1381,6 +1393,30 @@ mod test {
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert!(
             status.message().contains("protocol version mismatch"),
+            "unexpected message: {}",
+            status.message()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn register_rejects_push_executor_on_pull_scheduler()
+    -> Result<(), BallistaError> {
+        let config = SchedulerConfig::default().with_scheduler_policy(
+            ballista_core::config::TaskSchedulingPolicy::PullStaged,
+        );
+        let scheduler = test_scheduler_server(test_cluster_context(), config).await?;
+        let request = Request::new(RegisterExecutorParams {
+            metadata: Some(executor_registration("abc", BALLISTA_PROTOCOL_VERSION)),
+        });
+
+        let status = scheduler
+            .register_executor(request)
+            .await
+            .expect_err("a pull-staged scheduler should reject push registration");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("pull-staged"),
             "unexpected message: {}",
             status.message()
         );
