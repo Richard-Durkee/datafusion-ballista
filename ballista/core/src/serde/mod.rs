@@ -272,8 +272,16 @@ impl BallistaLogicalExtensionCodec {
 
 impl Default for BallistaLogicalExtensionCodec {
     fn default() -> Self {
+        Self::new(Arc::new(DefaultLogicalExtensionCodec {}))
+    }
+}
+
+impl BallistaLogicalExtensionCodec {
+    /// Ballista's plan nodes and file formats, with `default_codec` for every
+    /// other node, table provider and function.
+    pub fn new(default_codec: Arc<dyn LogicalExtensionCodec>) -> Self {
         Self {
-            default_codec: Arc::new(DefaultLogicalExtensionCodec {}),
+            default_codec,
             // Position in this list is important as it will be used for decoding.
             // If new codec is added it should go to last position.
             file_format_codecs: vec![
@@ -401,6 +409,72 @@ impl LogicalExtensionCodec for BallistaLogicalExtensionCodec {
             .encode(buf)
             .map_err(|e| DataFusionError::Internal(e.to_string()))
     }
+
+    fn try_decode_udf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
+        self.default_codec.try_decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(
+        &self,
+        node: &datafusion::logical_expr::ScalarUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_udf(node, buf)
+    }
+
+    fn try_decode_higher_order_function(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::HigherOrderUDF>> {
+        self.default_codec
+            .try_decode_higher_order_function(name, buf)
+    }
+
+    fn try_encode_higher_order_function(
+        &self,
+        node: &datafusion::logical_expr::HigherOrderUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec
+            .try_encode_higher_order_function(node, buf)
+    }
+
+    fn try_decode_udaf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::AggregateUDF>> {
+        self.default_codec.try_decode_udaf(name, buf)
+    }
+
+    fn try_encode_udaf(
+        &self,
+        node: &datafusion::logical_expr::AggregateUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_udaf(node, buf)
+    }
+
+    fn try_decode_udwf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::WindowUDF>> {
+        self.default_codec.try_decode_udwf(name, buf)
+    }
+
+    fn try_encode_udwf(
+        &self,
+        node: &datafusion::logical_expr::WindowUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_udwf(node, buf)
+    }
 }
 
 /// Physical extension codec for Ballista-specific execution plan nodes.
@@ -411,9 +485,22 @@ pub struct BallistaPhysicalExtensionCodec {
 
 impl Default for BallistaPhysicalExtensionCodec {
     fn default() -> Self {
-        Self {
-            default_codec: Arc::new(DefaultPhysicalExtensionCodec {}),
-        }
+        Self::new(Arc::new(DefaultPhysicalExtensionCodec {}))
+    }
+}
+
+impl BallistaPhysicalExtensionCodec {
+    /// Ballista's plan nodes, with `default_codec` for every other node and
+    /// for functions and expressions, including those inside Ballista's nodes.
+    ///
+    /// A node that isn't Ballista's is encoded with `default_codec` as is, and
+    /// a payload that doesn't decode as a Ballista node is handed to it. A
+    /// payload of `default_codec` that also decodes as a valid Ballista node
+    /// is read as the Ballista node, so it should carry a prefix of its own.
+    /// A Ballista node that fails to decode is offered to `default_codec`
+    /// too, which should reject payloads it didn't write.
+    pub fn new(default_codec: Arc<dyn PhysicalExtensionCodec>) -> Self {
+        Self { default_codec }
     }
 }
 
@@ -671,26 +758,32 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
         buf: &[u8],
         inputs: &[Arc<dyn ExecutionPlan>],
         ctx: &TaskContext,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-        let ballista_plan: protobuf::BallistaPhysicalPlanNode =
-            protobuf::BallistaPhysicalPlanNode::decode(buf).map_err(|e| {
-                DataFusionError::Internal(format!(
-                    "Could not deserialize BallistaPhysicalPlanNode: {e}"
-                ))
-            })?;
-
-        let ballista_plan =
-            ballista_plan.physical_plan_type.as_ref().ok_or_else(|| {
-                DataFusionError::Internal(
-                    "Could not deserialize BallistaPhysicalPlanNode because it's physical_plan_type is none".to_string()
-                )
-            })?;
-        let converter = DefaultPhysicalProtoConverter {};
-        let decode_ctx = PhysicalPlanDecodeContext::new(ctx, self);
-        match ballista_plan {
+        let plan = protobuf::BallistaPhysicalPlanNode::decode(buf)
+            .ok()
+            .and_then(|node| node.physical_plan_type);
+        let Some(ballista_plan) = plan.as_ref() else {
+            return self
+                .default_codec
+                .try_decode(buf, inputs, ctx, proto_converter)
+                .map_err(|e| {
+                    DataFusionError::Internal(format!(
+                        "not a Ballista plan node, and the default codec could not decode it: {e}"
+                    ))
+                });
+        };
+        // A payload of another codec can also parse as a Ballista node, since
+        // protobuf skips unknown fields, so the default codec gets a turn when
+        // the Ballista node doesn't decode.
+        let decoded = (|| -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+            let converter = DefaultPhysicalProtoConverter {};
+            let decode_ctx = PhysicalPlanDecodeContext::new(ctx, self);
+            match ballista_plan {
             PhysicalPlanType::ShuffleWriter(shuffle_writer) => {
-                let input = inputs[0].clone();
+                let input = inputs.first().cloned().ok_or_else(|| {
+                    DataFusionError::Internal("shuffle writer without an input".to_string())
+                })?;
 
                 // ShuffleWriterExec never repartitions. A plan that still
                 // carries an output partitioning is a legacy hash-shuffle
@@ -711,7 +804,9 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 )?))
             }
             PhysicalPlanType::RangeShuffleWriter(range_shuffle_writer) => {
-                let input = inputs[0].clone();
+                let input = inputs.first().cloned().ok_or_else(|| {
+                    DataFusionError::Internal("shuffle writer without an input".to_string())
+                })?;
 
                 Ok(Arc::new(RangeShuffleWriterExec::try_new(
                     range_shuffle_writer.job_id.clone().into(),
@@ -721,7 +816,9 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 )?))
             }
             PhysicalPlanType::SortShuffleWriter(sort_shuffle_writer) => {
-                let input = inputs[0].clone();
+                let input = inputs.first().cloned().ok_or_else(|| {
+                    DataFusionError::Internal("shuffle writer without an input".to_string())
+                })?;
 
                 let routing = match &sort_shuffle_writer.routing {
                     // Hash keeps its own field, which is all an older plan carries.
@@ -801,7 +898,9 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 )?))
             }
             PhysicalPlanType::PipelinedShuffleWriter(writer) => {
-                let input = inputs[0].clone();
+                let input = inputs.first().cloned().ok_or_else(|| {
+                    DataFusionError::Internal("shuffle writer without an input".to_string())
+                })?;
                 let partitioning = parse_protobuf_hash_partitioning(
                     writer.output_partitioning.as_ref(),
                     &decode_ctx,
@@ -1260,13 +1359,19 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
                 ))
             }
         }
+        })();
+        decoded.or_else(|ballista_error| {
+            self.default_codec
+                .try_decode(buf, inputs, ctx, proto_converter)
+                .map_err(|_| ballista_error)
+        })
     }
 
     fn try_encode(
         &self,
         node: Arc<dyn ExecutionPlan>,
         buf: &mut Vec<u8>,
-        _proto_converter: &dyn PhysicalProtoConverterExtension,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<(), DataFusionError> {
         if let Some(exec) = node.downcast_ref::<ShuffleWriterExec>() {
             let proto = protobuf::BallistaPhysicalPlanNode {
@@ -1780,11 +1885,99 @@ impl PhysicalExtensionCodec for BallistaPhysicalExtensionCodec {
             })?;
             Ok(())
         } else {
-            Err(DataFusionError::Internal(format!(
-                "Unsupported plan node, name: [{}] ",
-                node.name()
-            )))
+            let name = node.name().to_string();
+            self.default_codec
+                .try_encode(node, buf, proto_converter)
+                .map_err(|e| {
+                    DataFusionError::Internal(format!(
+                        "Unsupported plan node, name: [{name}]: {e}"
+                    ))
+                })
         }
+    }
+
+    fn try_decode_udf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
+        self.default_codec.try_decode_udf(name, buf)
+    }
+
+    fn try_encode_udf(
+        &self,
+        node: &datafusion::logical_expr::ScalarUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_udf(node, buf)
+    }
+
+    fn try_decode_higher_order_function(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::HigherOrderUDF>> {
+        self.default_codec
+            .try_decode_higher_order_function(name, buf)
+    }
+
+    fn try_encode_higher_order_function(
+        &self,
+        node: &datafusion::logical_expr::HigherOrderUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec
+            .try_encode_higher_order_function(node, buf)
+    }
+
+    fn try_decode_expr(
+        &self,
+        buf: &[u8],
+        inputs: &[Arc<dyn datafusion::physical_expr::PhysicalExpr>],
+        ctx: &datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn datafusion::physical_expr::PhysicalExpr>> {
+        self.default_codec.try_decode_expr(buf, inputs, ctx)
+    }
+
+    fn try_encode_expr(
+        &self,
+        node: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        buf: &mut Vec<u8>,
+        ctx: &datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_expr(node, buf, ctx)
+    }
+
+    fn try_decode_udaf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::AggregateUDF>> {
+        self.default_codec.try_decode_udaf(name, buf)
+    }
+
+    fn try_encode_udaf(
+        &self,
+        node: &datafusion::logical_expr::AggregateUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_udaf(node, buf)
+    }
+
+    fn try_decode_udwf(
+        &self,
+        name: &str,
+        buf: &[u8],
+    ) -> Result<Arc<datafusion::logical_expr::WindowUDF>> {
+        self.default_codec.try_decode_udwf(name, buf)
+    }
+
+    fn try_encode_udwf(
+        &self,
+        node: &datafusion::logical_expr::WindowUDF,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.default_codec.try_encode_udwf(node, buf)
     }
 }
 
@@ -1953,6 +2146,225 @@ mod test {
             decoded.output_partitioning().partition_count(),
             4,
             "EmptyExec partition count must survive round-trip through datafusion-proto"
+        );
+    }
+
+    /// A scalar function that no session registers, so only [`UserCodec`]
+    /// can rebuild it.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TagUdf {
+        signature: datafusion::logical_expr::Signature,
+    }
+
+    impl datafusion::logical_expr::ScalarUDFImpl for TagUdf {
+        fn name(&self) -> &str {
+            "tag"
+        }
+
+        fn signature(&self) -> &datafusion::logical_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int32)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion::logical_expr::ScalarFunctionArgs,
+        ) -> Result<datafusion::logical_expr::ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    fn tag_udf() -> Arc<datafusion::logical_expr::ScalarUDF> {
+        Arc::new(datafusion::logical_expr::ScalarUDF::new_from_impl(TagUdf {
+            signature: datafusion::logical_expr::Signature::exact(
+                vec![DataType::Int32],
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }))
+    }
+
+    /// A user codec for `EmptyExec` and the `tag` function.
+    #[derive(Debug)]
+    struct UserCodec;
+
+    impl PhysicalExtensionCodec for UserCodec {
+        fn try_decode(
+            &self,
+            buf: &[u8],
+            _inputs: &[Arc<dyn ExecutionPlan>],
+            _ctx: &TaskContext,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            assert_eq!(buf, b"user-empty");
+            Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+                create_test_schema(),
+            )))
+        }
+
+        fn try_encode(
+            &self,
+            node: Arc<dyn ExecutionPlan>,
+            buf: &mut Vec<u8>,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<()> {
+            assert_eq!(node.name(), "EmptyExec");
+            buf.extend_from_slice(b"user-empty");
+            Ok(())
+        }
+
+        fn try_decode_udf(
+            &self,
+            name: &str,
+            buf: &[u8],
+        ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
+            assert_eq!((name, buf), ("tag", &b"tag"[..]));
+            Ok(tag_udf())
+        }
+
+        fn try_encode_udf(
+            &self,
+            node: &datafusion::logical_expr::ScalarUDF,
+            buf: &mut Vec<u8>,
+        ) -> Result<()> {
+            if node.name() == "tag" {
+                buf.extend_from_slice(b"tag");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn other_nodes_go_to_the_default_codec() {
+        let codec = BallistaPhysicalExtensionCodec::new(Arc::new(UserCodec));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::empty::EmptyExec::new(create_test_schema()),
+        );
+        let mut buf = vec![];
+        codec
+            .try_encode(plan, &mut buf, &DefaultPhysicalProtoConverter {})
+            .unwrap();
+        assert_eq!(buf, b"user-empty");
+
+        let ctx = SessionContext::new().task_ctx();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
+        assert_eq!(decoded.name(), "EmptyExec");
+    }
+
+    #[test]
+    fn functions_go_to_the_default_codec() {
+        let codec = BallistaPhysicalExtensionCodec::new(Arc::new(UserCodec));
+        let mut buf = vec![];
+        codec.try_encode_udf(&tag_udf(), &mut buf).unwrap();
+        assert_eq!(buf, b"tag");
+        assert_eq!(codec.try_decode_udf("tag", &buf).unwrap().name(), "tag");
+    }
+
+    #[derive(Debug)]
+    struct UserLogicalCodec;
+
+    impl LogicalExtensionCodec for UserLogicalCodec {
+        fn try_decode(
+            &self,
+            _buf: &[u8],
+            _inputs: &[datafusion::logical_expr::LogicalPlan],
+            _ctx: &TaskContext,
+        ) -> Result<datafusion::logical_expr::Extension> {
+            unimplemented!()
+        }
+
+        fn try_encode(
+            &self,
+            _node: &datafusion::logical_expr::Extension,
+            _buf: &mut Vec<u8>,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn try_decode_table_provider(
+            &self,
+            _buf: &[u8],
+            _table_ref: &datafusion::common::TableReference,
+            _schema: SchemaRef,
+            _ctx: &TaskContext,
+        ) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
+            unimplemented!()
+        }
+
+        fn try_encode_table_provider(
+            &self,
+            _table_ref: &datafusion::common::TableReference,
+            _node: Arc<dyn datafusion::catalog::TableProvider>,
+            _buf: &mut Vec<u8>,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        fn try_decode_udf(
+            &self,
+            name: &str,
+            buf: &[u8],
+        ) -> Result<Arc<datafusion::logical_expr::ScalarUDF>> {
+            assert_eq!((name, buf), ("tag", &b"tag"[..]));
+            Ok(tag_udf())
+        }
+
+        fn try_encode_udf(
+            &self,
+            node: &datafusion::logical_expr::ScalarUDF,
+            buf: &mut Vec<u8>,
+        ) -> Result<()> {
+            if node.name() == "tag" {
+                buf.extend_from_slice(b"tag");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn logical_functions_go_to_the_default_codec() {
+        let codec = BallistaLogicalExtensionCodec::new(Arc::new(UserLogicalCodec));
+        let mut buf = vec![];
+        codec.try_encode_udf(&tag_udf(), &mut buf).unwrap();
+        assert_eq!(buf, b"tag");
+        assert_eq!(codec.try_decode_udf("tag", &buf).unwrap().name(), "tag");
+    }
+
+    /// A function in the partitioning of a Ballista node is encoded and
+    /// decoded with the user's codec, so the decoding session needn't have it.
+    #[tokio::test]
+    async fn functions_inside_ballista_nodes_use_the_default_codec() {
+        use datafusion::physical_expr::ScalarFunctionExpr;
+
+        let schema = create_test_schema();
+        let tag = ScalarFunctionExpr::try_new(
+            tag_udf(),
+            vec![col("id", schema.as_ref()).unwrap()],
+            schema.as_ref(),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        )
+        .unwrap();
+        let partitioning = Partitioning::Hash(vec![Arc::new(tag)], 4);
+        let plan = UnresolvedShuffleExec::new(1, schema, partitioning);
+
+        let codec = BallistaPhysicalExtensionCodec::new(Arc::new(UserCodec));
+        let mut buf = vec![];
+        codec
+            .try_encode(Arc::new(plan), &mut buf, &DefaultPhysicalProtoConverter {})
+            .unwrap();
+        let ctx = SessionContext::new().task_ctx();
+        let decoded = codec
+            .try_decode(&buf, &[], &ctx, &DefaultPhysicalProtoConverter {})
+            .unwrap();
+        let decoded = decoded.downcast_ref::<UnresolvedShuffleExec>().unwrap();
+        assert!(
+            format!("{:?}", decoded.properties().partitioning).contains("tag"),
+            "{:?}",
+            decoded.properties().partitioning
         );
     }
 
