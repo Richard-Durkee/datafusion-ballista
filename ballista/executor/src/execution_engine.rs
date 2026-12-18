@@ -58,6 +58,25 @@ pub trait ExecutionEngine: Sync + Send {
     ///
     /// The returned executor will be responsible for executing the given
     /// plan partition and writing shuffle output to the specified work directory.
+    ///
+    /// `plan` holds only this task's slice of each scan, apart from scans below
+    /// a partition collapse, which read everything, and
+    /// [`DefaultQueryStageExec`] runs every partition of `plan` from this one
+    /// instance. Some operators share state between the
+    /// partitions of one instance: scans steal each other's files while
+    /// `datafusion.execution.enable_file_stream_work_stealing` is on, and a
+    /// round-robin `RepartitionExec` routes rows by each input's batch order,
+    /// which two copies need not share. An engine
+    /// that runs partitions from separate copies of the plan, such as one
+    /// process per partition, must turn work stealing off in the copies'
+    /// session config, or every copy reads all of the task's files. It must
+    /// also run a stage with a round-robin repartition from a single copy.
+    ///
+    /// The executor sends the scheduler the operator metrics, runtime
+    /// statistics, runtime filters, window state and column statistics it
+    /// collects from the returned [`QueryStageExecutor`]. An engine that runs
+    /// operators elsewhere returns them from its own executor rather than
+    /// from the plan it was given.
     #[allow(clippy::too_many_arguments)]
     fn create_query_stage_exec(
         &self,
