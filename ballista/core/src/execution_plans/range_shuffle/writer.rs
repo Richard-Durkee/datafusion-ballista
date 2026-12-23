@@ -339,6 +339,9 @@ impl RangeShuffleWriterExec {
                     let rows = stats.num_rows.unwrap_or(0) as usize;
                     write_metrics.input_rows.add(rows);
                     write_metrics.output_rows.add(rows);
+                    write_metrics
+                        .bytes_written
+                        .add(stats.num_bytes.unwrap_or(0) as usize);
                     debug!(
                         "range shuffle partition {global_partition} indexed {} record \
                          blocks and {} dictionary blocks",
@@ -676,7 +679,7 @@ mod tests {
             )
             .unwrap(),
         );
-        drive(writer, SessionContext::new().task_ctx()).await;
+        drive(writer.clone(), SessionContext::new().task_ctx()).await;
 
         // Input partition 0 holds keys 1..4, which the sort coalesces into a
         // single output batch, so the index has one row keyed on its first row.
@@ -685,6 +688,23 @@ mod tests {
                 .unwrap();
         let index = index_path(&data);
         assert!(index.exists(), "index must sit beside the data file");
+
+        let data_length: u64 = (0..2)
+            .map(|p| {
+                let path = create_shuffle_path(
+                    &work_dir_path,
+                    &job.into(),
+                    stage_id,
+                    p,
+                    Some(0),
+                    false,
+                );
+                std::fs::metadata(path.unwrap()).unwrap().len()
+            })
+            .sum();
+        let metrics = writer.metrics().unwrap();
+        let written = metrics.sum_by_name("bytes_written").unwrap().as_usize();
+        assert_eq!(written as u64, data_length);
 
         let batch = read_index_file(&index).unwrap();
         assert_eq!(batch.num_rows(), 1, "one row per record batch written");

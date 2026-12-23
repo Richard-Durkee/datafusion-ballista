@@ -695,6 +695,8 @@ pub(crate) struct ShuffleWriteMetrics {
     pub(crate) write_time: metrics::Time,
     pub(crate) input_rows: metrics::Count,
     pub(crate) output_rows: metrics::Count,
+    /// Size of the shuffle data files, after encoding and compression
+    pub(crate) bytes_written: metrics::Count,
 }
 
 impl ShuffleWriteMetrics {
@@ -714,10 +716,14 @@ impl ShuffleWriteMetrics {
 
         let output_rows = MetricBuilder::new(metrics).output_rows(input_partition);
 
+        let bytes_written =
+            MetricBuilder::new(metrics).bytes_counter("bytes_written", input_partition);
+
         Self {
             write_time,
             input_rows,
             output_rows,
+            bytes_written,
         }
     }
 }
@@ -925,6 +931,9 @@ impl ShuffleWriterExec {
                     let rows = stats.num_rows.unwrap_or(0) as usize;
                     write_metrics.input_rows.add(rows);
                     write_metrics.output_rows.add(rows);
+                    write_metrics
+                        .bytes_written
+                        .add(stats.num_bytes.unwrap_or(0) as usize);
                     Ok::<_, DataFusionError>((
                         local_input_partition,
                         global_partition,
@@ -1476,6 +1485,38 @@ mod tests {
             rendered.contains("elapsed_compute"),
             "expected populated elapsed_compute metric in rendered plan:\n{rendered}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bytes_written_is_the_size_of_the_shuffle_files() -> Result<()> {
+        fn file_bytes(dir: &std::path::Path) -> u64 {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .map(|entry| match entry.file_type().unwrap().is_dir() {
+                    true => file_bytes(&entry.path()),
+                    false => entry.metadata().unwrap().len(),
+                })
+                .sum()
+        }
+
+        let work_dir = TempDir::new()?;
+        let writer = ShuffleWriterExec::try_new(
+            JobId::new("jobBytes"),
+            1,
+            two_by_two_input()?,
+            work_dir.path().to_str().unwrap().to_owned(),
+        )?;
+        writer
+            .clone()
+            .execute_shuffle_write(SessionContext::new().task_ctx())
+            .await?;
+
+        let metrics = writer.metrics().unwrap();
+        let written = metrics.sum_by_name("bytes_written").unwrap().as_usize();
+        assert!(written > 0);
+        assert_eq!(written as u64, file_bytes(work_dir.path()));
         Ok(())
     }
 

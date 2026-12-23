@@ -77,7 +77,7 @@ use log::{debug, warn};
 
 /// Result of finalizing shuffle output: (data_path, index_path, partition_write_stats)
 /// where partition_write_stats is (partition_id, num_batches, num_rows, num_bytes)
-type FinalizeResult = (PathBuf, PathBuf, Vec<(usize, u64, u64, u64)>);
+type FinalizeResult = (PathBuf, PathBuf, u64, Vec<(usize, u64, u64, u64)>);
 
 /// One local input partition's finished contribution to its task's shuffle
 /// file: its in-memory rows already encoded to IPC bytes, one buffer per
@@ -409,6 +409,8 @@ struct SortShuffleWriteMetrics {
     input_rows: metrics::Count,
     /// Number of output rows
     output_rows: metrics::Count,
+    /// Size of the shuffle data files, after encoding and compression
+    bytes_written: metrics::Count,
     /// Number of spill events. The input loop counts one each time it flushes
     /// its buffered partitions to disk, because the runtime `MemoryPool`
     /// rejected a reservation grow or the per-task buffer budget was reached.
@@ -506,6 +508,8 @@ impl SortShuffleWriteMetrics {
             spill_time: MetricBuilder::new(metrics).subset_time("spill_time", partition),
             input_rows: MetricBuilder::new(metrics).counter("input_rows", partition),
             output_rows: MetricBuilder::new(metrics).output_rows(partition),
+            bytes_written: MetricBuilder::new(metrics)
+                .bytes_counter("bytes_written", partition),
             spill_count: MetricBuilder::new(metrics).counter("spill_count", partition),
             spill_bytes: MetricBuilder::new(metrics).counter("spill_bytes", partition),
         }
@@ -939,7 +943,8 @@ fn spill_all_partitions(
 /// (spilled bytes copied verbatim, then in-memory rows re-encoded), which the
 /// reader already crosses transparently.
 ///
-/// Returns (data_path, index_path, partition_stats) where partition_stats is
+/// Returns (data_path, index_path, data_length, partition_stats) where
+/// data_length is the size of the data file and partition_stats is
 /// a vector of (partition_id, num_batches, num_rows, num_bytes) tuples.
 fn write_task_consolidated(
     work_dir: &str,
@@ -1025,7 +1030,7 @@ fn write_task_consolidated(
         .write_to_file(&index_path)
         .map_err(|e| DataFusionError::Execution(format!("{e:?}")))?;
 
-    Ok((data_path, index_path, partition_stats))
+    Ok((data_path, index_path, total as u64, partition_stats))
 }
 impl DisplayAs for SortShuffleWriterExec {
     fn fmt_as(
@@ -1308,9 +1313,10 @@ async fn run_coordinator(
         timer.done();
 
         match result {
-            Ok((data_path, index_path, partition_stats)) => {
+            Ok((data_path, index_path, data_length, partition_stats)) => {
                 let total_rows: u64 = partition_stats.iter().map(|(_, _, r, _)| *r).sum();
                 write_metrics.output_rows.add(total_rows as usize);
+                write_metrics.bytes_written.add(data_length as usize);
                 debug!(
                     "Sort shuffle write for task {} completed. Output: {:?}, \
                      Index: {:?}, Inputs: {}, Rows: {}",
@@ -2068,6 +2074,8 @@ mod tests {
             .join("1")
             .join("0")
             .join("data.arrow");
+        let written = metrics.sum_by_name("bytes_written").unwrap().as_usize();
+        assert_eq!(written as u64, std::fs::metadata(&data_path)?.len());
         let index_path = data_path.with_extension("arrow.index");
         let mut seen: HashSet<i64> = HashSet::new();
         let total_rows = num_batches * rows_per_batch;
