@@ -365,6 +365,21 @@ $SPARK_HOME/bin/spark-submit \
   --debug
 ```
 
+## Benchmarking a Cluster with Problems
+
+`degraded.py` measures how much slower queries get when something goes wrong. It
+runs them on a local cluster of three executors, then again with one executor
+slowed down, one executor killed, little memory, and a skewed join key.
+
+```bash
+cargo build --release --bin ballista-scheduler --bin ballista-executor --bin tpch
+python3 degraded.py --bin-dir ../target/release --data /path/to/tpch-parquet
+```
+
+Results are checked against DataFusion in one process. The data should be
+large enough for the queries to take a few seconds. `--low-memory`,
+`--slow-factor` and `--lost-after` set how bad each problem is.
+
 ## TPC-DS
 
 The `tpcds` binary runs the TPC-DS queries on a Ballista cluster. With
