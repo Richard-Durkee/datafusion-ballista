@@ -18,7 +18,8 @@
 //! Timing a query suite and writing its JSON summary, shared by the TPC-H and
 //! TPC-DS runners so both produce the same summary format.
 
-use crate::execute_query_capturing_answer;
+use crate::execute_query_capturing_plans;
+use crate::job_metrics::{JobMetrics, collect_job_metrics};
 use datafusion::DATAFUSION_VERSION;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty;
@@ -34,6 +35,10 @@ use std::time::{Instant, SystemTime};
 pub struct QueryResult {
     pub elapsed: f64,
     pub row_count: usize,
+    /// What the query did on the cluster. Absent for queries that ran in this
+    /// process and in summaries written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobMetrics>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,8 +63,23 @@ impl QueryRun {
         }
     }
 
-    pub fn add_result(&mut self, elapsed: f64, row_count: usize) {
-        self.iterations.push(QueryResult { elapsed, row_count })
+    pub fn add_result(
+        &mut self,
+        elapsed: f64,
+        row_count: usize,
+        job: Option<JobMetrics>,
+    ) {
+        self.iterations.push(QueryResult {
+            elapsed,
+            row_count,
+            job,
+        })
+    }
+
+    /// The metrics of the last completed iteration, which is the least
+    /// affected by cold caches.
+    pub fn job(&self) -> Option<&JobMetrics> {
+        self.iterations.last().and_then(|r| r.job.as_ref())
     }
 
     /// Fastest completed iteration in seconds, or `None` if no iteration
@@ -182,7 +202,7 @@ pub fn print_iteration(
 
 /// Runs `sqls` on `ctx` `iterations` times, pushing each iteration's timing
 /// into `query_run`, and returns the answer batches from the last iteration
-/// (see `execute_query_capturing_answer`). On error, `query_run` already holds
+/// (see `execute_query_capturing_plans`). On error, `query_run` already holds
 /// whatever iterations completed before the failure.
 pub async fn time_query(
     ctx: &SessionContext,
@@ -195,14 +215,16 @@ pub async fn time_query(
     let mut result = vec![];
     for i in 0..iterations {
         let start = Instant::now();
-        result = execute_query_capturing_answer(ctx, sqls, debug).await?;
+        let (answer, plans) = execute_query_capturing_plans(ctx, sqls, debug).await?;
         let elapsed = start.elapsed().as_secs_f64();
+        result = answer;
+        let job = collect_job_metrics(ctx, &plans).await;
         if debug {
             pretty::print_batches(&result)?;
         }
         let row_count = result.iter().map(|b| b.num_rows()).sum();
         print_iteration(query, i, iterations, elapsed, row_count);
-        query_run.add_result(elapsed, row_count);
+        query_run.add_result(elapsed, row_count, job);
     }
     Ok(result)
 }
@@ -261,7 +283,7 @@ mod tests {
     fn query_run_with(query: usize, times: &[f64], rows: usize) -> QueryRun {
         let mut qr = QueryRun::new(query);
         for &t in times {
-            qr.add_result(t, rows);
+            qr.add_result(t, rows, None);
         }
         qr
     }
@@ -278,6 +300,14 @@ mod tests {
         let qr = QueryRun::new(7);
         assert_eq!(qr.min_elapsed(), None);
         assert_eq!(qr.row_count(), None);
+    }
+
+    #[test]
+    fn summaries_without_job_metrics_still_load() {
+        let old = r#"{"query":1,"iterations":[{"elapsed":1.5,"row_count":4}]}"#;
+        let run: QueryRun = serde_json::from_str(old).unwrap();
+        assert_eq!(run.job(), None);
+        assert_eq!(run.min_elapsed(), Some(1.5));
     }
 
     #[test]
@@ -310,11 +340,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = run_suite("tpcds", &[1, 2, 3], Some(dir.path()), {
             async |query: usize, run: &mut QueryRun| {
-                run.add_result(query as f64, 10);
+                run.add_result(query as f64, 10, None);
                 if query == 2 {
                     return Err(DataFusionError::Execution("boom".to_string()));
                 }
-                run.add_result(query as f64, 10);
+                run.add_result(query as f64, 10, None);
                 Ok(())
             }
         })
@@ -352,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn run_suite_without_output_writes_nothing() {
         let run = run_suite("tpch", &[4], None, async |_, run: &mut QueryRun| {
-            run.add_result(0.5, 1);
+            run.add_result(0.5, 1, None);
             Ok(())
         })
         .await

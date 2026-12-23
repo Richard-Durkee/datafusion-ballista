@@ -23,9 +23,9 @@ use crate::extension::{
     BallistaConfigGrpcEndpoint, BallistaGrpcMetadataInterceptor, SessionConfigExt,
 };
 use crate::serde::protobuf::{
-    CancelJobParams, ExecuteQueryParams, GetJobStatusParams, GetJobStatusResult,
-    KeyValuePair, PartitionLocation, execute_query_params::Query, execute_query_result,
-    job_status, scheduler_grpc_client::SchedulerGrpcClient,
+    CancelJobParams, ExecuteQueryParams, GetJobMetricsResult, GetJobStatusParams,
+    GetJobStatusResult, KeyValuePair, PartitionLocation, execute_query_params::Query,
+    execute_query_result, job_status, scheduler_grpc_client::SchedulerGrpcClient,
 };
 use crate::serde::protobuf::{RunningJob, SuccessfulJob};
 use crate::serde::scheduler::PipelinedPartitionLocation;
@@ -168,6 +168,29 @@ impl<T: 'static + AsLogicalPlan> DistributedQueryExec<T> {
     /// Returns the scheduler job id after the query has been accepted.
     pub fn job_id(&self) -> Option<JobId> {
         self.job_id.lock().clone()
+    }
+
+    /// Fetches the metrics of every operator of the job that ran this query,
+    /// grouped by stage.
+    ///
+    /// This must be called after the query has run, because it relies on the
+    /// scheduler-assigned job id. Returns an error if the query has not been
+    /// executed yet. Only stages that completed successfully are included.
+    pub async fn job_metrics(
+        &self,
+        session_config: &SessionConfig,
+    ) -> Result<GetJobMetricsResult> {
+        let job_id = self.job_id().ok_or_else(|| {
+            DataFusionError::Execution(
+                "Cannot fetch job metrics: query has not been executed yet".to_string(),
+            )
+        })?;
+        crate::execution_plans::distributed_explain_analyze::fetch_job_metrics(
+            &self.scheduler_url,
+            &job_id,
+            session_config.clone(),
+        )
+        .await
     }
 
     /// Fetch and render the physical plan that executed on the cluster for this

@@ -19,6 +19,7 @@
 
 use ballista::extension::SessionConfigExt;
 use ballista::prelude::SessionContextExt;
+use ballista_benchmarks::job_metrics::{collect_job_metrics, run_statement};
 use ballista_benchmarks::summary::{
     BenchmarkRun, QueryRun, print_iteration, run_suite, time_query,
 };
@@ -529,28 +530,25 @@ async fn run_ballista_query(
     let answer_idx = answer_statement_index(sqls);
     let mut batches = vec![];
     for i in 0..opt.iterations {
+        let mut plans = Vec::with_capacity(sqls.len());
         let start = Instant::now();
         for (idx, sql) in sqls.iter().enumerate() {
-            let df = ctx
-                .sql(sql)
-                .await
-                .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
-            let plan = df.clone().into_optimized_plan()?;
             if opt.debug {
-                println!("=== Optimized logical plan ===\n{plan:?}\n");
+                println!("Executing: {sql}");
             }
-            let collected = df
-                .collect()
+            let (collected, plan) = run_statement(&ctx, sql)
                 .await
                 .map_err(|e| DataFusionError::Plan(format!("{e:?}")))?;
+            plans.push(plan);
             if idx == answer_idx {
                 batches = collected;
             }
         }
         let elapsed = start.elapsed().as_secs_f64();
+        let job = collect_job_metrics(&ctx, &plans).await;
         let row_count = batches.iter().map(|b| b.num_rows()).sum();
         print_iteration(query, i, opt.iterations, elapsed, row_count);
-        query_run.add_result(elapsed, row_count);
+        query_run.add_result(elapsed, row_count, job);
         if opt.debug {
             pretty::print_batches(&batches)?;
         }
@@ -700,7 +698,92 @@ fn run_compare(opt: CompareOpt) -> Result<()> {
         format!("{total_delta:+.3}"),
         total_pct
     );
+    print_work_changes(&baseline, &candidate);
     Ok(())
+}
+
+/// Lists the queries that did a different amount of work in the two runs, such
+/// as scanning or shuffling more. Unlike the times, these don't depend on how
+/// busy the machine was. Prints nothing if either run has no job metrics.
+fn print_work_changes(baseline: &BenchmarkRun, candidate: &BenchmarkRun) {
+    let changes = work_changes(baseline, candidate);
+    let compared = baseline
+        .queries
+        .iter()
+        .filter(|b| b.job().is_some())
+        .filter(|b| {
+            candidate
+                .queries
+                .iter()
+                .any(|c| c.query == b.query && c.job().is_some())
+        })
+        .count();
+    if compared == 0 {
+        return;
+    }
+    println!(
+        "\nCompared the work of {compared} queries. Changes of \
+         {WORK_CHANGE_PERCENT}% or more:"
+    );
+    if changes.is_empty() {
+        println!("none");
+    }
+    for WorkChange {
+        query,
+        counter,
+        baseline,
+        candidate,
+    } in changes
+    {
+        println!("{query:>5}  {counter:<14} {baseline:>16} -> {candidate}");
+    }
+}
+
+/// The smallest change of a counter that [`work_changes`] reports. Counters
+/// can move between runs of the same build. The size of the shuffle files
+/// depends on how rows were batched. And when a task covers several partitions,
+/// range shuffle writers and the operators below a point that merges partitions
+/// can be counted once for each of them, so those counts depend on how the
+/// scheduler packed the partitions.
+/// `ballista.scheduler.max_partitions_per_task=1` rules that out.
+const WORK_CHANGE_PERCENT: u64 = 5;
+
+#[derive(Debug, PartialEq, Eq)]
+struct WorkChange {
+    query: usize,
+    counter: &'static str,
+    baseline: u64,
+    candidate: u64,
+}
+
+fn work_changes(baseline: &BenchmarkRun, candidate: &BenchmarkRun) -> Vec<WorkChange> {
+    let mut changes = vec![];
+    for base in &baseline.queries {
+        let Some(base_job) = base.job() else { continue };
+        let Some(job) = candidate
+            .queries
+            .iter()
+            .find(|q| q.query == base.query)
+            .and_then(QueryRun::job)
+        else {
+            continue;
+        };
+        for ((counter, before), (_, after)) in
+            base_job.counters().into_iter().zip(job.counters())
+        {
+            if before != after
+                && before.abs_diff(after) * 100 >= before * WORK_CHANGE_PERCENT
+            {
+                changes.push(WorkChange {
+                    query: base.query,
+                    counter,
+                    baseline: before,
+                    candidate: after,
+                });
+            }
+        }
+    }
+    changes
 }
 
 async fn loadtest_ballista(opt: BallistaLoadtestOpt) -> Result<()> {
@@ -1360,6 +1443,7 @@ fn string_schema(schema: Schema) -> Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ballista_benchmarks::job_metrics::JobMetrics;
     use datafusion::arrow::array::{ArrayRef, Date32Array, Int64Array, StringArray};
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::physical_plan::FileScanConfig;
@@ -1440,7 +1524,7 @@ mod tests {
     fn query_run_with(query: usize, times: &[f64], rows: usize) -> QueryRun {
         let mut qr = QueryRun::new(query);
         for &t in times {
-            qr.add_result(t, rows);
+            qr.add_result(t, rows, None);
         }
         qr
     }
@@ -1482,6 +1566,36 @@ mod tests {
         let run = run_with(vec![qr]);
         let cmp = compare_benchmark_runs(&run, &run);
         assert!(cmp[0].baseline.is_none());
+    }
+
+    #[test]
+    fn work_changes_lists_counters_that_moved_past_the_threshold() {
+        let run = |scan_bytes, shuffle_rows, spill_count| {
+            let mut qr = QueryRun::new(5);
+            // Only the last iteration is compared.
+            qr.add_result(1.0, 1, Some(JobMetrics::default()));
+            let job = JobMetrics {
+                scan_bytes,
+                shuffle_rows,
+                spill_count,
+                planning_ms: scan_bytes,
+                ..Default::default()
+            };
+            qr.add_result(1.0, 1, Some(job));
+            run_with(vec![qr])
+        };
+        let change = |counter, baseline, candidate| WorkChange {
+            query: 5,
+            counter,
+            baseline,
+            candidate,
+        };
+        // 4% more bytes is below the threshold; a first spill is not.
+        assert_eq!(
+            work_changes(&run(1000, 100, 0), &run(1040, 50, 1)),
+            [change("shuffle_rows", 100, 50), change("spill_count", 0, 1)]
+        );
+        assert_eq!(work_changes(&run(7, 7, 7), &run(7, 7, 7)), []);
     }
 
     /// Writes `batch` as a Parquet file at `root/relative`.

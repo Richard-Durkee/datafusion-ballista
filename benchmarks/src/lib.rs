@@ -21,6 +21,7 @@
 //! path resolution, answer-statement selection, Ballista session setup, Parquet
 //! table registration, and suite timing (see [`summary`]).
 
+pub mod job_metrics;
 pub mod summary;
 
 use ballista::extension::SessionConfigExt;
@@ -36,6 +37,7 @@ use datafusion::datasource::listing::{ListingOptions, ListingTableUrl};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionState;
 use datafusion::execution::options::ReadOptions;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{
     Expr, ParquetReadOptions, SessionConfig, SessionContext, cast, ident, lit, nullif,
 };
@@ -244,19 +246,31 @@ pub async fn execute_query_capturing_answer(
     statements: &[String],
     debug: bool,
 ) -> Result<Vec<RecordBatch>> {
+    let (answer, _) = execute_query_capturing_plans(ctx, statements, debug).await?;
+    Ok(answer)
+}
+
+/// Like [`execute_query_capturing_answer`], but also returns the physical plan
+/// that ran for each statement.
+pub async fn execute_query_capturing_plans(
+    ctx: &SessionContext,
+    statements: &[String],
+    debug: bool,
+) -> Result<(Vec<RecordBatch>, Vec<Arc<dyn ExecutionPlan>>)> {
     let answer_idx = answer_statement_index(statements);
     let mut answer = vec![];
+    let mut plans = Vec::with_capacity(statements.len());
     for (idx, sql) in statements.iter().enumerate() {
         if debug {
             println!("Executing: {sql}");
         }
-        let df = ctx.sql(sql).await?;
-        let collected = df.collect().await?;
+        let (collected, plan) = job_metrics::run_statement(ctx, sql).await?;
+        plans.push(plan);
         if idx == answer_idx {
             answer = collected;
         }
     }
-    Ok(answer)
+    Ok((answer, plans))
 }
 
 /// The type of a Hive partition column that only exists in the directory

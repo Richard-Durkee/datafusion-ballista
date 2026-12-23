@@ -225,6 +225,15 @@ delta percent, suite totals, and row-count agreement:
 cargo run --release --bin tpch compare baseline.json candidate.json
 ```
 
+For queries that ran on a cluster, each iteration also records what the query
+did, under `job`: planning and execution time, stages, partitions, rows and
+bytes scanned and shuffled, and spills. `compare` lists the queries whose work
+changed. These counters don't depend on how busy the machine is, so they show a
+plan change that the times are too noisy to show. By default a task can cover
+several partitions, and some operators are then counted once per partition, so
+the counts can differ a little between runs. Pass
+`-c ballista.scheduler.max_partitions_per_task=1` to both runs to avoid that.
+
 ## Comparing Ballista with Spark, Comet and Trino on Kubernetes
 
 [`cluster/`](cluster/README.md) has scripts that run TPC-H and TPC-DS on a
