@@ -419,6 +419,71 @@ fn observe_memory_pools(
     })
 }
 
+/// Resolves the policy that gives each task its memory pool: the configured
+/// override, or a pool sized from the executor's memory budget. The pools are
+/// reported to `memory_metrics` when it is set.
+fn task_pool_policy(
+    opt: &ExecutorProcessConfig,
+    vcores: usize,
+    memory_metrics: Option<&ExecutorMemoryMetrics>,
+) -> Result<MemoryPoolPolicy, BallistaError> {
+    let (policy, pool_size) = if let Some(policy) = &opt.override_memory_pool_policy {
+        info!("Executor memory pool: set by a custom policy");
+        (policy.clone(), None)
+    } else {
+        sized_pool_policy(opt, vcores)?
+    };
+    Ok(match memory_metrics {
+        Some(metrics) => {
+            metrics.set_pool_size(pool_size);
+            observe_memory_pools(policy, metrics.clone())
+        }
+        None => policy,
+    })
+}
+
+/// Policy for the budget set by `memory_pool_size` and `memory_pool_fraction`,
+/// with the size of that budget, or `None` when it is unbounded.
+fn sized_pool_policy(
+    opt: &ExecutorProcessConfig,
+    vcores: usize,
+) -> Result<(MemoryPoolPolicy, Option<u64>), BallistaError> {
+    let fraction = opt.memory_pool_fraction;
+    match detect_pool(memory_budget_from_cli(opt.memory_pool_size, fraction)) {
+        ResolvedPool::Bounded { bytes, source } => {
+            let per_vcore = bytes / vcores as u64;
+            let source_desc = match source {
+                PoolSource::Configured => "configured via --memory-pool-size".to_string(),
+                PoolSource::AutoCgroup => {
+                    format!("auto: {:.0}% of cgroup memory limit", fraction * 100.0)
+                }
+                PoolSource::AutoHost => {
+                    format!("auto: {:.0}% of host memory", fraction * 100.0)
+                }
+            };
+            info!(
+                "Executor memory pool: {} ({source_desc}), \
+                 split across {vcores} vcores ({}/vcore)",
+                bytesize::ByteSize::b(bytes),
+                bytesize::ByteSize::b(per_vcore),
+            );
+            Ok((memory_pool_policy(bytes, vcores)?, Some(bytes)))
+        }
+        ResolvedPool::Unbounded(reason) => {
+            match reason {
+                UnboundedReason::Explicit => {
+                    info!("Executor memory pool: unbounded (--memory-pool-size 0)")
+                }
+                UnboundedReason::Undetected => warn!(
+                    "Executor memory pool: unbounded (could not detect host or \
+                     cgroup memory limit; set --memory-pool-size to enable spilling)"
+                ),
+            }
+            Ok((identity_pool_policy(), None))
+        }
+    }
+}
+
 /// Configuration for the executor process.
 ///
 /// This struct contains all settings needed to run an executor, including
@@ -472,10 +537,11 @@ pub struct ExecutorProcessConfig {
     pub executor_heartbeat_interval_seconds: u64,
     /// Metric collection policy of this executor instance
     pub metric_collection_policy: ExecutorMetricCollectionPolicy,
-    /// Optional total memory pool size in bytes. When set, every task's
-    /// runtime env receives a FairSpillPool of size
-    /// `memory_pool_size / vcores`. When `None`, no pool is
-    /// installed and DataFusion falls back to its unbounded default.
+    /// Optional total memory pool size in bytes. Every task's runtime env
+    /// receives a FairSpillPool of size `memory_pool_size / vcores` for each
+    /// vcore it claims. When `None`, the size is `memory_pool_fraction` of the
+    /// detected memory limit. `Some(0)` installs no pool. Not used when
+    /// `override_memory_pool_policy` is set.
     pub memory_pool_size: Option<u64>,
     /// Fraction (0.0, 1.0] of the detected host/cgroup memory limit used for the
     /// auto memory pool when `memory_pool_size` is `None`.
@@ -498,7 +564,23 @@ pub struct ExecutorProcessConfig {
     /// Overrides default function registry
     pub override_function_registry: Option<Arc<BallistaFunctionRegistry>>,
     /// [RuntimeProducer] override option
+    ///
+    /// Unless `override_memory_pool_policy` is set, the memory pool of the
+    /// runtime it returns is only used when `memory_pool_size` is `Some(0)`, or
+    /// when no memory limit is detected. Otherwise each task gets a pool sized
+    /// by the executor.
     pub override_runtime_producer: Option<RuntimeProducer>,
+    /// [MemoryPoolPolicy] override option
+    ///
+    /// Takes a base runtime and the number of vcores it is for, and returns the
+    /// runtime to run with. It replaces the pool sized by `memory_pool_size` and
+    /// `memory_pool_fraction`. A policy that returns the base runtime unchanged
+    /// keeps the pool set by `override_runtime_producer`.
+    ///
+    /// The tasks of a pipelined job share the runtime of one call. With push
+    /// scheduling, the policy is also called with 1 vcore to decode launched
+    /// tasks. So it should be cheap, and not assume one call per task.
+    pub override_memory_pool_policy: Option<MemoryPoolPolicy>,
     /// [ConfigProducer] override option
     pub override_config_producer: Option<ConfigProducer>,
     /// [PhysicalExtensionCodec] override option
@@ -578,6 +660,7 @@ impl Default for ExecutorProcessConfig {
             override_execution_engine: None,
             override_function_registry: None,
             override_runtime_producer: None,
+            override_memory_pool_policy: None,
             override_config_producer: None,
             override_logical_codec: None,
             override_physical_codec: None,
@@ -707,55 +790,7 @@ async fn start_executor_process_inner(
         None => base_runtime_producer,
     };
 
-    let fraction = opt.memory_pool_fraction;
-    let pool_policy: MemoryPoolPolicy =
-        match detect_pool(memory_budget_from_cli(opt.memory_pool_size, fraction)) {
-            ResolvedPool::Bounded { bytes, source } => {
-                if let Some(metrics) = &memory_metrics {
-                    metrics.set_pool_size(Some(bytes));
-                }
-                let per_vcore = bytes / vcores as u64;
-                let source_desc = match source {
-                    PoolSource::Configured => {
-                        "configured via --memory-pool-size".to_string()
-                    }
-                    PoolSource::AutoCgroup => {
-                        format!("auto: {:.0}% of cgroup memory limit", fraction * 100.0)
-                    }
-                    PoolSource::AutoHost => {
-                        format!("auto: {:.0}% of host memory", fraction * 100.0)
-                    }
-                };
-                info!(
-                    "Executor memory pool: {} ({source_desc}), \
-                     split across {vcores} vcores ({}/vcore)",
-                    bytesize::ByteSize::b(bytes),
-                    bytesize::ByteSize::b(per_vcore),
-                );
-                memory_pool_policy(bytes, vcores)?
-            }
-            ResolvedPool::Unbounded(reason) => {
-                if let Some(metrics) = &memory_metrics {
-                    metrics.set_pool_size(None);
-                }
-                match reason {
-                    UnboundedReason::Explicit => {
-                        info!("Executor memory pool: unbounded (--memory-pool-size 0)")
-                    }
-                    UnboundedReason::Undetected => warn!(
-                        "Executor memory pool: unbounded (could not detect host or \
-                         cgroup memory limit; set --memory-pool-size to enable spilling)"
-                    ),
-                }
-                identity_pool_policy()
-            }
-        };
-
-    let pool_policy = if let Some(metrics) = memory_metrics.clone() {
-        observe_memory_pools(pool_policy, metrics)
-    } else {
-        pool_policy
-    };
+    let pool_policy = task_pool_policy(&opt, vcores, memory_metrics.as_ref())?;
 
     // Combined producer preserving the current per-task behavior: build a fresh
     // base env, then apply the pool policy. Used by `Executor::produce_runtime`
@@ -1870,6 +1905,54 @@ mod memory_pool_tests {
         drop(first);
         drop(second);
         assert_eq!(metrics.snapshot().unwrap().pool_count, 0);
+    }
+
+    #[test]
+    fn custom_policy_replaces_the_sized_pool() {
+        let metrics = ExecutorMemoryMetrics::default();
+        let config = ExecutorProcessConfig {
+            memory_pool_size: Some(8192),
+            override_memory_pool_policy: Some(Arc::new(|base, _, vcores| {
+                RuntimeEnvBuilder::from_runtime_env(&base)
+                    .with_memory_pool(Arc::new(GreedyMemoryPool::new(
+                        100 * vcores as usize,
+                    )))
+                    .build_arc()
+            })),
+            ..Default::default()
+        };
+        let policy = task_pool_policy(&config, 8, Some(&metrics)).unwrap();
+        let env =
+            policy(Arc::new(RuntimeEnv::default()), &SessionConfig::new(), 2).unwrap();
+
+        assert!(env.memory_pool.is::<GreedyMemoryPool>());
+        assert!(matches!(
+            env.memory_pool.memory_limit(),
+            MemoryLimit::Finite(200)
+        ));
+        let usage = metrics.snapshot().unwrap();
+        assert_eq!((usage.pool_size, usage.pool_count), (None, 1));
+    }
+
+    #[test]
+    fn custom_policy_can_keep_the_pool_of_the_base_runtime() {
+        let base = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(1024)))
+            .build_arc()
+            .unwrap();
+        let mut config = ExecutorProcessConfig {
+            memory_pool_size: Some(8192),
+            ..Default::default()
+        };
+        let task_pool = |config: &ExecutorProcessConfig| {
+            let policy = task_pool_policy(config, 8, None).unwrap();
+            let env = policy(base.clone(), &SessionConfig::new(), 1).unwrap();
+            env.memory_pool.clone()
+        };
+        assert!(!Arc::ptr_eq(&task_pool(&config), &base.memory_pool));
+
+        config.override_memory_pool_policy = Some(Arc::new(|base, _, _| Ok(base)));
+        assert!(Arc::ptr_eq(&task_pool(&config), &base.memory_pool));
     }
 
     #[test]

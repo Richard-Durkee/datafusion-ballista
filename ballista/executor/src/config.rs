@@ -295,6 +295,7 @@ impl TryFrom<Config> for ExecutorProcessConfig {
             override_function_registry: None,
             override_config_producer: None,
             override_runtime_producer: None,
+            override_memory_pool_policy: None,
             override_logical_codec: None,
             override_physical_codec: None,
             override_arrow_flight_service: None,

@@ -51,7 +51,8 @@ struct MemoryMetricsState {
 /// A point-in-time view of executor memory pool usage.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExecutorMemoryUsage {
-    /// Resolved executor-wide pool budget in bytes; `None` means unbounded.
+    /// Resolved executor-wide pool budget in bytes; `None` means unbounded,
+    /// or that `override_memory_pool_policy` sets the pools.
     /// Per-task limits are sized from this budget according to their vcore claims.
     pub pool_size: Option<u64>,
     /// Sum of current reservations across distinct live task pools, in bytes.

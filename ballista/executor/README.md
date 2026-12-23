@@ -70,7 +70,7 @@ Executors started this way also send these figures to the scheduler in push-mode
 the `memory_pool_reserved`, `memory_pool_size` and `allocated_memory` metrics in
 `GET /api/executors` and `GET /api/executor/{executor_id}`. They are process metrics, so they're
 sent when the metrics collection policy is `proc` (the default) or `all`. `memory_pool_size` is
-left out when the pool is unbounded. Allocated bytes are only sent when a source is set with
+left out when the pool is unbounded or set by `override_memory_pool_policy`. Allocated bytes are only sent when a source is set with
 `ExecutorMemoryMetrics::set_allocated_bytes_source`, as the standalone binary does with
 `alloc_accounting::current_balance`. Pull-mode executors report no heartbeat metrics
 (`poll_work` carries none), so none of these appear for them.
@@ -79,8 +79,10 @@ left out when the pool is unbounded. Allocated bytes are only sent when a source
 
 `ExecutorProcessConfig` carries the same override hooks as the scheduler, so an embedder can supply
 its own runtime producer, config producer, or plan codecs. See
-`examples/examples/custom-executor.rs`. `new_standalone_executor` starts an in-process executor,
-which is what the client's standalone mode uses.
+`examples/examples/custom-executor.rs`. The executor also takes `override_memory_pool_policy`, which
+chooses the memory pool of each task instead of `--memory-pool-size`. The executor does not know the
+policy's budget, so `ExecutorMemoryUsage::pool_size` is then `None`. `new_standalone_executor`
+starts an in-process executor, which is what the client's standalone mode uses.
 
 ## Cargo features
 
