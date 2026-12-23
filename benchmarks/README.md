@@ -365,6 +365,18 @@ $SPARK_HOME/bin/spark-submit \
   --debug
 ```
 
+The report lists the mean, p50, p95, p99 and maximum latency of each query and
+the queries finished per second. `--output <dir>` also writes it as JSON, with
+every request. Queries that failed are counted, but left out of the latencies.
+If there are any, the exit code is not zero.
+
+By default each client sends its next query when the previous one is done, so a
+slow cluster gets less load. With `--rate 5`, five queries are due every second,
+however long they take, and the time a query waited for a free client counts
+towards its latency. `--concurrency` still limits how many run at once. The
+order of the queries depends only on `--seed`, so two builds can be given the
+same load.
+
 ## TPC-DS
 
 The `tpcds` binary runs the TPC-DS queries on a Ballista cluster. With

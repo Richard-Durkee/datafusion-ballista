@@ -17,8 +17,8 @@
 
 //! Benchmark derived from TPC-H. This is not an official TPC-H benchmark.
 
-use ballista::extension::SessionConfigExt;
 use ballista::prelude::SessionContextExt;
+use ballista_benchmarks::loadtest::{Arrival, pick_queries, run_load};
 use ballista_benchmarks::summary::{
     BenchmarkRun, QueryRun, print_iteration, run_suite, time_query,
 };
@@ -56,10 +56,8 @@ use datafusion::{
     arrow::util::pretty,
     datasource::listing::{ListingOptions, ListingTable, ListingTableConfig},
 };
-use futures::future::join_all;
-use rand::prelude::*;
-use std::ops::Div;
 use std::{
+    collections::HashMap,
     fs,
     iter::Iterator,
     path::{Path, PathBuf},
@@ -217,6 +215,23 @@ struct BallistaLoadtestOpt {
     /// Number of connections
     #[structopt(short = "c", long = "concurrency", default_value = "5")]
     concurrency: usize,
+
+    /// Requests per second to send, however long they take. Without it, each
+    /// client sends its next request when the previous one is done.
+    #[structopt(long = "rate")]
+    rate: Option<f64>,
+
+    /// Seed for the order of the queries
+    #[structopt(long = "seed", default_value = "0")]
+    seed: u64,
+
+    /// Directory to write a JSON report with every request to
+    #[structopt(parse(from_os_str), short = "o", long = "output")]
+    output_path: Option<PathBuf>,
+
+    /// Override a session config as key=value. Can be given more than once.
+    #[structopt(long = "config", number_of_values = 1)]
+    config_overrides: Vec<String>,
 
     /// Number of partitions to process in parallel
     #[structopt(short = "n", long = "partitions", default_value = "2")]
@@ -705,98 +720,106 @@ fn run_compare(opt: CompareOpt) -> Result<()> {
 
 async fn loadtest_ballista(opt: BallistaLoadtestOpt) -> Result<()> {
     println!("Running loadtest_ballista with the following options: {opt:?}");
-
-    let config = SessionConfig::new_with_ballista()
-        .with_target_partitions(opt.partitions)
-        .with_batch_size(opt.batch_size);
-
-    let state = SessionStateBuilder::new()
-        .with_default_features()
-        .with_config(config)
-        .build();
-
-    let concurrency = opt.concurrency;
-    let request_amount = opt.requests;
-    let mut clients = vec![];
-
-    for _num in 0..concurrency {
-        let address = format!(
-            "df://{}:{}",
-            opt.host.clone().unwrap().as_str(),
-            opt.port.unwrap()
-        );
-        clients.push(SessionContext::remote_with_state(&address, state.clone()).await?);
-    }
-
-    // register tables with Ballista context
-    let path = opt.path.to_str().unwrap();
-    let file_format = opt.file_format.as_str();
-    let sql_path = opt.sql_path.to_str().unwrap().to_string();
-
-    for ctx in &clients {
-        register_tables(path, file_format, ctx, opt.debug, !opt.no_partition_cols)
-            .await?;
-    }
-
-    let request_per_thread = request_amount.div(concurrency);
-    // run benchmark
-    let query_list: Vec<usize> = opt
+    let (Some(host), Some(port)) = (&opt.host, opt.port) else {
+        return Err(DataFusionError::Configuration(
+            "--host and --port are required".to_owned(),
+        ));
+    };
+    let query_list = opt
         .query_list
         .split(',')
-        .map(|s| s.parse().unwrap())
-        .collect();
-    println!("query list: {:?} ", query_list);
-
-    let total = Instant::now();
-    let mut futures = vec![];
-
-    for (client_id, client) in clients.into_iter().enumerate() {
-        let query_list_clone = query_list.clone();
-        let sql_path_clone = sql_path.clone();
-        let handle = tokio::spawn(async move {
-            for i in 0..request_per_thread {
-                let query_id = query_list_clone
-                    .get(
-                        (0..query_list_clone.len())
-                            .choose(&mut rand::rng())
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let sql =
-                    get_query_sql_by_path(query_id.to_owned(), sql_path_clone.clone())
-                        .unwrap();
-                println!(
-                    "Client {} Round {} Query {} started",
-                    client_id, i, query_id
-                );
-                let start = Instant::now();
-                let df = client
-                    .sql(&sql)
-                    .await
-                    .map_err(|e| DataFusionError::Plan(format!("{e:?}")))
-                    .unwrap();
-                let batches = df
-                    .collect()
-                    .await
-                    .map_err(|e| DataFusionError::Plan(format!("{e:?}")))
-                    .unwrap();
-                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-                println!(
-                    "Client {} Round {} Query {} took {:.1} ms ",
-                    client_id, i, query_id, elapsed
-                );
-                if opt.debug && !batches.is_empty() {
-                    pretty::print_batches(&batches).unwrap();
-                }
-            }
-        });
-        futures.push(handle);
+        .map(|s| s.trim().parse())
+        .collect::<std::result::Result<Vec<usize>, _>>()
+        .map_err(|e| DataFusionError::Configuration(format!("--query-list: {e}")))?;
+    let sql_path = opt.sql_path.to_string_lossy();
+    let mut sql = HashMap::new();
+    for &query in &query_list {
+        let text = get_query_sql_by_path(query, sql_path.to_string())?;
+        sql.insert(query, split_statements(&text));
     }
-    join_all(futures).await;
-    let elapsed = total.elapsed().as_secs_f64() * 1000.0;
-    println!("###############################");
-    println!("load test  took {elapsed:.1} ms");
-    Ok(())
+    if let Some(dir) = &opt.output_path {
+        fs::create_dir_all(dir)?;
+    }
+
+    let config =
+        benchmark_session_config(opt.partitions, opt.batch_size, &opt.config_overrides);
+    let address = format!("df://{host}:{port}");
+    let mut clients = vec![];
+    for _ in 0..opt.concurrency {
+        // A state of its own for each client, since clones of one share a
+        // catalog, and with it the view that q15 creates and drops.
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(config.clone())
+            .build();
+        let ctx = SessionContext::remote_with_state(&address, state).await?;
+        register_tables(
+            opt.path.to_str().unwrap(),
+            &opt.file_format,
+            &ctx,
+            opt.debug,
+            !opt.no_partition_cols,
+        )
+        .await?;
+        clients.push(ctx);
+    }
+
+    let queries = pick_queries(&query_list, opt.requests, opt.seed)?;
+    let arrival = opt.rate.map_or(Arrival::BackToBack, Arrival::Rate);
+    let (clients, sql, debug) = (Arc::new(clients), Arc::new(sql), opt.debug);
+    let report = run_load(
+        queries,
+        opt.concurrency,
+        arrival,
+        move |client, query| {
+            let (clients, sql) = (Arc::clone(&clients), Arc::clone(&sql));
+            async move { run_statements(&clients[client], &sql[&query]).await }
+        },
+        move |batches: Vec<RecordBatch>| {
+            if debug && !batches.is_empty() {
+                pretty::print_batches(&batches).expect("the batches have one schema");
+            }
+        },
+    )
+    .await?;
+    report.print();
+    if let Some(dir) = &opt.output_path {
+        report.write_json(dir)?;
+    }
+    report.check()
+}
+
+/// The statements of a query file.
+fn split_statements(text: &str) -> Vec<String> {
+    text.split(';')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Runs the statements of a query, and returns the batches they returned. If one
+/// fails, those after the answer still run, so that a view is dropped.
+async fn run_statements(
+    ctx: &SessionContext,
+    statements: &[String],
+) -> Result<Vec<RecordBatch>> {
+    let answer = answer_statement_index(statements);
+    let mut result = Ok(vec![]);
+    for (i, sql) in statements.iter().enumerate() {
+        if result.is_err() && i <= answer {
+            continue;
+        }
+        let batches = async { ctx.sql(sql).await?.collect().await }.await;
+        result = match (result, batches) {
+            (Ok(mut all), Ok(batches)) => {
+                all.extend(batches);
+                Ok(all)
+            }
+            (Err(first), _) => Err(first),
+            (Ok(_), Err(e)) => Err(e),
+        };
+    }
+    result
 }
 
 fn get_query_sql_by_path(query: usize, mut sql_path: String) -> Result<String> {
@@ -805,7 +828,9 @@ fn get_query_sql_by_path(query: usize, mut sql_path: String) -> Result<String> {
     }
     if query > 0 && query < 23 {
         let filename = format!("{sql_path}/q{query}.sql");
-        Ok(fs::read_to_string(filename).expect("failed to read query"))
+        fs::read_to_string(&filename).map_err(|e| {
+            DataFusionError::Execution(format!("failed to read {filename}: {e}"))
+        })
     } else {
         Err(DataFusionError::Plan(
             "invalid query. Expected value between 1 and 22".to_owned(),
@@ -1369,6 +1394,23 @@ mod tests {
     use std::env;
     use std::fs::File;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_failed_query_still_drops_its_view() {
+        let ctx = SessionContext::new();
+        let query = |select| {
+            let sql = format!("create view v as select 1 as a; {select}; drop view v;\n");
+            split_statements(&sql)
+        };
+        for _ in 0..2 {
+            let failed = run_statements(&ctx, &query("select b from v")).await;
+            assert!(failed.unwrap_err().to_string().contains("b"));
+        }
+        let batches = run_statements(&ctx, &query("select a from v")).await;
+        let rows: usize = batches.unwrap().iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 1);
+        assert!(ctx.table("v").await.is_err());
+    }
 
     #[test]
     fn select_queries_runs_whole_suite_by_default() {

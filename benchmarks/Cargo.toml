@@ -51,12 +51,14 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
     "parking_lot",
     "sync",
+    "time",
 ] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 datafusion-functions-aggregate-common = { workspace = true }
 ordered-float = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 harness = false

@@ -21,6 +21,7 @@
 //! path resolution, answer-statement selection, Ballista session setup, Parquet
 //! table registration, and suite timing (see [`summary`]).
 
+pub mod loadtest;
 pub mod summary;
 
 use ballista::extension::SessionConfigExt;
