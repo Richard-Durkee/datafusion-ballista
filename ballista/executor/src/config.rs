@@ -127,8 +127,15 @@ pub struct Config {
     )]
     pub concurrent_tasks: Option<usize>,
     /// Task scheduling policy: pull-staged (executor polls) or push-staged (scheduler pushes).
-    #[arg(short = 's', long, default_value_t = ballista_core::config::TaskSchedulingPolicy::default(), help = "The task scheduling policy used by scheduler. Configuration must match with scheduler configured policy.")]
+    #[arg(short = 's', long, default_value_t = ballista_core::config::TaskSchedulingPolicy::default(), help = "The task scheduling policy used by scheduler. Sets the default for --task-delivery: push-staged offers push, pull-staged offers pull.")]
     pub task_scheduling_policy: ballista_core::config::TaskSchedulingPolicy,
+    /// Task delivery modes to offer the scheduler, most preferred first.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Task delivery modes to offer the scheduler, most preferred first (push, pull). The scheduler picks the first one it accepts. Defaults to the mode that matches --task-scheduling-policy."
+    )]
+    pub task_delivery: Vec<ballista_core::config::TaskDelivery>,
     /// Interval in seconds between job data cleanup runs (0 = disabled).
     #[arg(
         long,
@@ -276,6 +283,7 @@ impl TryFrom<Config> for ExecutorProcessConfig {
             graceful_shutdown_timeout_seconds: opt.graceful_shutdown_timeout_seconds,
             vcores,
             task_scheduling_policy: opt.task_scheduling_policy,
+            task_delivery: opt.task_delivery,
             work_dir: opt.work_dir,
             log_dir: opt.log_dir,
             log_rotation_policy: opt.log_rotation_policy,

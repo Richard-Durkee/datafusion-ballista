@@ -44,6 +44,11 @@ class SchedulerGrpcStub:
                 request_serializer=ballista__pb2.RegisterExecutorParams.SerializeToString,
                 response_deserializer=ballista__pb2.RegisterExecutorResult.FromString,
                 _registered_method=True)
+        self.NegotiateTaskDelivery = channel.unary_unary(
+                '/ballista.protobuf.SchedulerGrpc/NegotiateTaskDelivery',
+                request_serializer=ballista__pb2.NegotiateTaskDeliveryParams.SerializeToString,
+                response_deserializer=ballista__pb2.NegotiateTaskDeliveryResult.FromString,
+                _registered_method=True)
         self.HeartBeatFromExecutor = channel.unary_unary(
                 '/ballista.protobuf.SchedulerGrpc/HeartBeatFromExecutor',
                 request_serializer=ballista__pb2.HeartBeatParams.SerializeToString,
@@ -113,6 +118,15 @@ class SchedulerGrpcServicer:
 
     def RegisterExecutor(self, request, context):
         """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def NegotiateTaskDelivery(self, request, context):
+        """Called by an executor before it registers or polls, to agree on how it
+        receives tasks. Fails with FAILED_PRECONDITION when the scheduler accepts
+        none of the offered modes.
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -198,6 +212,11 @@ def add_SchedulerGrpcServicer_to_server(servicer, server):
                     servicer.RegisterExecutor,
                     request_deserializer=ballista__pb2.RegisterExecutorParams.FromString,
                     response_serializer=ballista__pb2.RegisterExecutorResult.SerializeToString,
+            ),
+            'NegotiateTaskDelivery': grpc.unary_unary_rpc_method_handler(
+                    servicer.NegotiateTaskDelivery,
+                    request_deserializer=ballista__pb2.NegotiateTaskDeliveryParams.FromString,
+                    response_serializer=ballista__pb2.NegotiateTaskDeliveryResult.SerializeToString,
             ),
             'HeartBeatFromExecutor': grpc.unary_unary_rpc_method_handler(
                     servicer.HeartBeatFromExecutor,
@@ -309,6 +328,33 @@ class SchedulerGrpc:
             '/ballista.protobuf.SchedulerGrpc/RegisterExecutor',
             ballista__pb2.RegisterExecutorParams.SerializeToString,
             ballista__pb2.RegisterExecutorResult.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def NegotiateTaskDelivery(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ballista.protobuf.SchedulerGrpc/NegotiateTaskDelivery',
+            ballista__pb2.NegotiateTaskDeliveryParams.SerializeToString,
+            ballista__pb2.NegotiateTaskDeliveryResult.FromString,
             options,
             channel_credentials,
             insecure,

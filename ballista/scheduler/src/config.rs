@@ -25,7 +25,9 @@ use crate::state::adaptive::AdaptiveRules;
 use ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver;
 use ballista_core::extension::EndpointOverrideFn;
 use ballista_core::{
-    ConfigProducer, JobId, config::TaskSchedulingPolicy, ids::new_instance_id,
+    ConfigProducer, JobId,
+    config::{TaskDelivery, TaskSchedulingPolicy},
+    ids::new_instance_id,
 };
 use datafusion_proto::logical_plan::LogicalExtensionCodec;
 use datafusion_proto::physical_plan::PhysicalExtensionCodec;
@@ -590,6 +592,11 @@ impl SchedulerConfig {
     /// Returns whether push-staged scheduling policy is being used.
     pub fn is_push_staged_scheduling(&self) -> bool {
         matches!(self.scheduling_policy, TaskSchedulingPolicy::PushStaged)
+    }
+
+    /// The task delivery modes this scheduler accepts from executors.
+    pub fn accepted_task_delivery(&self) -> Vec<TaskDelivery> {
+        vec![TaskDelivery::for_policy(self.scheduling_policy)]
     }
 
     /// Sets the namespace for this scheduler.

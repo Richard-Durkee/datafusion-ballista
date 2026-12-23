@@ -560,6 +560,7 @@ mod tests {
     use crate::metrics::LoggingMetricsCollector;
     use crate::test_util::fresh_runtime_producer;
     use ballista_core::JobId;
+    use ballista_core::config::TaskDelivery;
     use ballista_core::registry::BallistaFunctionRegistry;
     use ballista_core::serde::BallistaCodec;
     use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
@@ -572,7 +573,8 @@ mod tests {
         ExecuteQueryResult, ExecutorRegistration, ExecutorStoppedParams,
         ExecutorStoppedResult, GetJobMetricsParams, GetJobMetricsResult,
         GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
-        PollWorkParams, PollWorkResult, RegisterExecutorParams, RegisterExecutorResult,
+        NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult, PollWorkParams,
+        PollWorkResult, RegisterExecutorParams, RegisterExecutorResult,
         RemoveSessionParams, RemoveSessionResult, ShuffleWritePartition, TaskDefinition,
         UpdateTaskStatusParams, UpdateTaskStatusResult,
     };
@@ -682,6 +684,13 @@ mod tests {
             &self,
             _: Request<RegisterExecutorParams>,
         ) -> GrpcResult<RegisterExecutorResult> {
+            not_called()
+        }
+
+        async fn negotiate_task_delivery(
+            &self,
+            _: Request<NegotiateTaskDeliveryParams>,
+        ) -> GrpcResult<NegotiateTaskDeliveryResult> {
             not_called()
         }
 
@@ -861,6 +870,25 @@ mod tests {
             "statuses reported by each poll should end with the finished task's, then none: {:?}",
             polls.lock()
         );
+    }
+
+    #[tokio::test]
+    async fn negotiation_falls_back_to_the_preferred_mode_on_an_old_scheduler() {
+        // `MockScheduler` answers `NegotiateTaskDelivery` with `Unimplemented`,
+        // as a scheduler that predates it does.
+        let mut scheduler =
+            SchedulerGrpcClient::new(SchedulerGrpcServer::new(MockScheduler {
+                task: Mutex::new(None),
+                polls: Arc::default(),
+            }));
+        let chosen = crate::executor_process::negotiate_task_delivery(
+            &mut scheduler,
+            &ExecutorRegistration::default(),
+            &[TaskDelivery::Pull, TaskDelivery::Push],
+        )
+        .await
+        .expect("an old scheduler is not an error");
+        assert_eq!(chosen, TaskDelivery::Pull);
     }
 
     #[tokio::test]

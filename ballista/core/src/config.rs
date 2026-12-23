@@ -1476,6 +1476,76 @@ impl std::str::FromStr for TaskSchedulingPolicy {
     }
 }
 
+/// How a scheduler gets tasks to an executor.
+///
+/// An executor offers the modes it can use, in order of preference, and the
+/// scheduler picks the first one it accepts (see
+/// `SchedulerGrpc::NegotiateTaskDelivery`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+#[cfg_attr(feature = "build-binary", derive(clap::ValueEnum))]
+pub enum TaskDelivery {
+    /// The executor serves `ExecutorGrpc` and the scheduler calls it to launch
+    /// tasks. Used by push-staged scheduling.
+    Push,
+    /// The executor polls the scheduler for tasks. Used by pull-staged
+    /// scheduling.
+    Pull,
+}
+
+impl TaskDelivery {
+    /// The delivery mode that matches a scheduling policy.
+    pub fn for_policy(policy: TaskSchedulingPolicy) -> Self {
+        match policy {
+            TaskSchedulingPolicy::PushStaged => TaskDelivery::Push,
+            TaskSchedulingPolicy::PullStaged => TaskDelivery::Pull,
+        }
+    }
+}
+
+impl From<TaskDelivery> for crate::serde::protobuf::TaskDeliveryMode {
+    fn from(delivery: TaskDelivery) -> Self {
+        match delivery {
+            TaskDelivery::Push => Self::Push,
+            TaskDelivery::Pull => Self::Pull,
+        }
+    }
+}
+
+impl TryFrom<crate::serde::protobuf::TaskDeliveryMode> for TaskDelivery {
+    type Error = DataFusionError;
+
+    fn try_from(
+        mode: crate::serde::protobuf::TaskDeliveryMode,
+    ) -> std::result::Result<Self, Self::Error> {
+        use crate::serde::protobuf::TaskDeliveryMode;
+        match mode {
+            TaskDeliveryMode::Push => Ok(TaskDelivery::Push),
+            TaskDeliveryMode::Pull => Ok(TaskDelivery::Pull),
+            TaskDeliveryMode::Unspecified => Err(DataFusionError::Configuration(
+                "task delivery mode is unspecified".to_string(),
+            )),
+        }
+    }
+}
+
+impl Display for TaskDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskDelivery::Push => f.write_str("push"),
+            TaskDelivery::Pull => f.write_str("pull"),
+        }
+    }
+}
+
+#[cfg(feature = "build-binary")]
+impl std::str::FromStr for TaskDelivery {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        clap::ValueEnum::from_str(s, true)
+    }
+}
+
 /// Configures the log file rotation policy.
 #[derive(Clone, Copy, Debug, serde::Deserialize, Default)]
 #[cfg_attr(feature = "build-binary", derive(clap::ValueEnum))]

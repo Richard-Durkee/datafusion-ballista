@@ -34,6 +34,12 @@ class SketchType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     SKETCH_TYPE_UNSPECIFIED: _ClassVar[SketchType]
     SKETCH_TYPE_HLL: _ClassVar[SketchType]
+
+class TaskDeliveryMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    TASK_DELIVERY_MODE_UNSPECIFIED: _ClassVar[TaskDeliveryMode]
+    TASK_DELIVERY_MODE_PUSH: _ClassVar[TaskDeliveryMode]
+    TASK_DELIVERY_MODE_PULL: _ClassVar[TaskDeliveryMode]
 BUFFER_MODE_DAM: BufferMode
 SCALAR_OP_NODE_ADD: ScalarOpNode
 SCALAR_OP_NODE_MIN: ScalarOpNode
@@ -45,6 +51,9 @@ SHUFFLE_FILE_KIND_DATA: ShuffleFileKind
 SHUFFLE_FILE_KIND_INDEX: ShuffleFileKind
 SKETCH_TYPE_UNSPECIFIED: SketchType
 SKETCH_TYPE_HLL: SketchType
+TASK_DELIVERY_MODE_UNSPECIFIED: TaskDeliveryMode
+TASK_DELIVERY_MODE_PUSH: TaskDeliveryMode
+TASK_DELIVERY_MODE_PULL: TaskDeliveryMode
 
 class BallistaLogicalPlanNode(_message.Message):
     __slots__ = ("cache_node",)
@@ -1271,6 +1280,20 @@ class RegisterExecutorResult(_message.Message):
     SUCCESS_FIELD_NUMBER: _ClassVar[int]
     success: bool
     def __init__(self, success: _Optional[bool] = ...) -> None: ...
+
+class NegotiateTaskDeliveryParams(_message.Message):
+    __slots__ = ("metadata", "offered")
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    OFFERED_FIELD_NUMBER: _ClassVar[int]
+    metadata: ExecutorRegistration
+    offered: _containers.RepeatedScalarFieldContainer[TaskDeliveryMode]
+    def __init__(self, metadata: _Optional[_Union[ExecutorRegistration, _Mapping]] = ..., offered: _Optional[_Iterable[_Union[TaskDeliveryMode, str]]] = ...) -> None: ...
+
+class NegotiateTaskDeliveryResult(_message.Message):
+    __slots__ = ("chosen",)
+    CHOSEN_FIELD_NUMBER: _ClassVar[int]
+    chosen: TaskDeliveryMode
+    def __init__(self, chosen: _Optional[_Union[TaskDeliveryMode, str]] = ...) -> None: ...
 
 class HeartBeatParams(_message.Message):
     __slots__ = ("executor_id", "metrics", "status", "metadata")

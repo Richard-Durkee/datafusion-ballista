@@ -17,6 +17,7 @@
 
 use axum::extract::ConnectInfo;
 use ballista_core::config::BALLISTA_JOB_NAME;
+use ballista_core::config::TaskDelivery;
 use ballista_core::error::{BallistaError, Result as BResult};
 use ballista_core::extension::SessionConfigHelperExt;
 use ballista_core::serde::protobuf::execute_query_params::Query;
@@ -28,11 +29,12 @@ use ballista_core::serde::protobuf::{
     ExecuteQuerySuccessResult, ExecutorHeartbeat, ExecutorRegistration,
     ExecutorStoppedParams, ExecutorStoppedResult, FailedTask, GetJobMetricsParams,
     GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult, HeartBeatParams,
-    HeartBeatResult, JobStatus, KeyValuePair, PollWorkParams, PollWorkResult,
-    RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
-    RemoveSessionResult, TaskDefinition, TaskStatus, UpdateTaskStatusParams,
-    UpdateTaskStatusResult, execute_query_failure_result, execute_query_result,
-    executor_metric::Metric, task_status,
+    HeartBeatResult, JobStatus, KeyValuePair, NegotiateTaskDeliveryParams,
+    NegotiateTaskDeliveryResult, PollWorkParams, PollWorkResult, RegisterExecutorParams,
+    RegisterExecutorResult, RemoveSessionParams, RemoveSessionResult, TaskDefinition,
+    TaskDeliveryMode, TaskStatus, UpdateTaskStatusParams, UpdateTaskStatusResult,
+    execute_query_failure_result, execute_query_result, executor_metric::Metric,
+    task_status,
 };
 use ballista_core::serde::scheduler::ExecutorMetadata;
 use ballista_core::version;
@@ -83,6 +85,20 @@ fn check_protocol_version(metadata: &ExecutorRegistration) -> Result<(), Status>
         "protocol version mismatch: scheduler={}, executor={}",
         BALLISTA_PROTOCOL_VERSION, metadata.ballista_protocol_version,
     )))
+}
+
+/// The delivery mode for an executor that offers `offered`, most preferred
+/// first: the first one in `accepted`. Offered values this scheduler does not
+/// know, as sent by a newer executor, are skipped.
+fn choose_task_delivery(
+    offered: &[i32],
+    accepted: &[TaskDelivery],
+) -> Option<TaskDelivery> {
+    offered
+        .iter()
+        .filter_map(|mode| TaskDeliveryMode::try_from(*mode).ok())
+        .filter_map(|mode| TaskDelivery::try_from(mode).ok())
+        .find(|delivery| accepted.contains(delivery))
 }
 
 /// Rejects a job submission from a client whose major version differs from
@@ -261,6 +277,56 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
         } else {
             warn!("Received invalid register executor request");
             Err(Status::invalid_argument("Missing metadata in request"))
+        }
+    }
+
+    async fn negotiate_task_delivery(
+        &self,
+        request: Request<NegotiateTaskDeliveryParams>,
+    ) -> Result<Response<NegotiateTaskDeliveryResult>, Status> {
+        let NegotiateTaskDeliveryParams { metadata, offered } = request.into_inner();
+        let Some(metadata) = metadata else {
+            return Err(Status::invalid_argument("Missing metadata in request"));
+        };
+        check_protocol_version(&metadata)?;
+        let accepted = self.state.config.accepted_task_delivery();
+        match choose_task_delivery(&offered, &accepted) {
+            Some(chosen) => {
+                info!(
+                    "Executor {} will receive tasks by {chosen} delivery",
+                    metadata.id
+                );
+                Ok(Response::new(NegotiateTaskDeliveryResult {
+                    chosen: TaskDeliveryMode::from(chosen).into(),
+                }))
+            }
+            None => {
+                let offered: Vec<String> = offered
+                    .iter()
+                    .map(|mode| match TaskDeliveryMode::try_from(*mode) {
+                        Ok(mode) => match TaskDelivery::try_from(mode) {
+                            Ok(delivery) => delivery.to_string(),
+                            Err(_) => "unspecified".to_string(),
+                        },
+                        Err(_) => format!("unknown ({mode})"),
+                    })
+                    .collect();
+                let accepted: Vec<String> =
+                    accepted.iter().map(ToString::to_string).collect();
+                error!(
+                    "Rejecting executor {}: it offers task delivery [{}], this scheduler accepts [{}]",
+                    metadata.id,
+                    offered.join(", "),
+                    accepted.join(", ")
+                );
+                Err(Status::failed_precondition(format!(
+                    "no common task delivery mode: the executor offers [{}], \
+                     the scheduler ({} scheduling) accepts [{}]",
+                    offered.join(", "),
+                    self.state.config.scheduling_policy,
+                    accepted.join(", ")
+                )))
+            }
         }
     }
 
@@ -1046,13 +1112,15 @@ mod test {
     };
 
     use crate::config::SchedulerConfig;
+    use ballista_core::config::TaskSchedulingPolicy;
     use ballista_core::error::BallistaError;
     use ballista_core::serde::BallistaCodec;
     use ballista_core::serde::protobuf::execute_query_params::Query;
     use ballista_core::serde::protobuf::{
         ExecuteQueryParams, ExecutorMetric, ExecutorStatus, ExecutorStoppedParams,
-        HeartBeatParams, PollWorkParams, PollWorkResult, RegisterExecutorParams,
-        TaskDefinition, execute_query_result, executor_metric, executor_status,
+        HeartBeatParams, NegotiateTaskDeliveryParams, PollWorkParams, PollWorkResult,
+        RegisterExecutorParams, TaskDefinition, TaskDeliveryMode, execute_query_result,
+        executor_metric, executor_status,
     };
     use ballista_core::{BALLISTA_PROTOCOL_VERSION, BALLISTA_VERSION};
 
@@ -1384,6 +1452,124 @@ mod test {
             "unexpected message: {}",
             status.message()
         );
+        Ok(())
+    }
+
+    fn negotiate(offered: &[TaskDeliveryMode]) -> Request<NegotiateTaskDeliveryParams> {
+        Request::new(NegotiateTaskDeliveryParams {
+            metadata: Some(executor_registration("abc", BALLISTA_PROTOCOL_VERSION)),
+            offered: offered.iter().map(|mode| (*mode).into()).collect(),
+        })
+    }
+
+    async fn scheduler_with_policy(
+        policy: TaskSchedulingPolicy,
+    ) -> Result<SchedulerServer<LogicalPlanNode, PhysicalPlanNode>, BallistaError> {
+        test_scheduler_server(
+            test_cluster_context(),
+            SchedulerConfig::default().with_scheduler_policy(policy),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn negotiation_picks_the_first_offered_mode_the_scheduler_accepts()
+    -> Result<(), BallistaError> {
+        let offered = [TaskDeliveryMode::Push, TaskDeliveryMode::Pull];
+        for (policy, expected) in [
+            (TaskSchedulingPolicy::PushStaged, TaskDeliveryMode::Push),
+            (TaskSchedulingPolicy::PullStaged, TaskDeliveryMode::Pull),
+        ] {
+            let scheduler = scheduler_with_policy(policy).await?;
+            let chosen = scheduler
+                .negotiate_task_delivery(negotiate(&offered))
+                .await
+                .expect("a common mode exists")
+                .into_inner()
+                .chosen;
+            assert_eq!(chosen, i32::from(expected), "{policy} scheduler");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negotiation_follows_the_executor_preference() {
+        use super::choose_task_delivery;
+        use ballista_core::config::TaskDelivery::{Pull, Push};
+        let both = [Push, Pull];
+        let offer = |modes: &[TaskDeliveryMode]| -> Vec<i32> {
+            modes.iter().map(|mode| (*mode).into()).collect()
+        };
+        assert_eq!(
+            choose_task_delivery(
+                &offer(&[TaskDeliveryMode::Pull, TaskDeliveryMode::Push]),
+                &both
+            ),
+            Some(Pull)
+        );
+        assert_eq!(
+            choose_task_delivery(
+                &offer(&[TaskDeliveryMode::Push, TaskDeliveryMode::Pull]),
+                &both
+            ),
+            Some(Push)
+        );
+        assert_eq!(
+            choose_task_delivery(&offer(&[TaskDeliveryMode::Push]), &[Pull]),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn negotiation_skips_modes_the_scheduler_does_not_know()
+    -> Result<(), BallistaError> {
+        // A newer executor can offer a mode this scheduler has never heard of.
+        let scheduler = scheduler_with_policy(TaskSchedulingPolicy::PullStaged).await?;
+        let request = Request::new(NegotiateTaskDeliveryParams {
+            metadata: Some(executor_registration("abc", BALLISTA_PROTOCOL_VERSION)),
+            offered: vec![99, TaskDeliveryMode::Pull.into()],
+        });
+        let chosen = scheduler
+            .negotiate_task_delivery(request)
+            .await
+            .expect("pull is offered after the unknown mode")
+            .into_inner()
+            .chosen;
+        assert_eq!(chosen, i32::from(TaskDeliveryMode::Pull));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn negotiation_rejects_an_executor_with_no_common_mode()
+    -> Result<(), BallistaError> {
+        let scheduler = scheduler_with_policy(TaskSchedulingPolicy::PullStaged).await?;
+        let status = scheduler
+            .negotiate_task_delivery(negotiate(&[TaskDeliveryMode::Push]))
+            .await
+            .expect_err("a pull-staged scheduler does not push");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(
+            status.message().contains("offers [push]")
+                && status.message().contains("accepts [pull]"),
+            "unexpected message: {}",
+            status.message()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn negotiation_rejects_protocol_mismatch() -> Result<(), BallistaError> {
+        let scheduler = test_scheduler().await?;
+        let request = Request::new(NegotiateTaskDeliveryParams {
+            metadata: Some(executor_registration("abc", BALLISTA_PROTOCOL_VERSION + 1)),
+            offered: vec![TaskDeliveryMode::Push.into()],
+        });
+        let status = scheduler
+            .negotiate_task_delivery(request)
+            .await
+            .expect_err("negotiation with mismatched version should be rejected");
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert!(status.message().contains("protocol version mismatch"));
         Ok(())
     }
 

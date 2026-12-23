@@ -1210,6 +1210,28 @@ message RegisterExecutorResult {
   bool success = 1;
 }
 
+// How the scheduler gets tasks to an executor. See `TaskDelivery` in
+// `ballista_core::config`.
+enum TaskDeliveryMode {
+  TASK_DELIVERY_MODE_UNSPECIFIED = 0;
+  // The executor serves ExecutorGrpc and the scheduler calls it.
+  TASK_DELIVERY_MODE_PUSH = 1;
+  // The executor polls the scheduler with PollWork.
+  TASK_DELIVERY_MODE_PULL = 2;
+}
+
+message NegotiateTaskDeliveryParams {
+  ExecutorRegistration metadata = 1;
+  // The modes the executor can use, most preferred first.
+  repeated TaskDeliveryMode offered = 2;
+}
+
+message NegotiateTaskDeliveryResult {
+  // The mode the executor must use: the first offered mode the scheduler
+  // accepts.
+  TaskDeliveryMode chosen = 1;
+}
+
 message HeartBeatParams {
   string executor_id = 1;
   repeated ExecutorMetric metrics = 2;
@@ -1483,6 +1505,11 @@ service SchedulerGrpc {
   rpc PollWork (PollWorkParams) returns (PollWorkResult) {}
 
   rpc RegisterExecutor(RegisterExecutorParams) returns (RegisterExecutorResult) {}
+
+  // Called by an executor before it registers or polls, to agree on how it
+  // receives tasks. Fails with FAILED_PRECONDITION when the scheduler accepts
+  // none of the offered modes.
+  rpc NegotiateTaskDelivery (NegotiateTaskDeliveryParams) returns (NegotiateTaskDeliveryResult) {}
 
   // Push-based task scheduler will only leverage this interface
   // rather than the PollWork interface to report executor states

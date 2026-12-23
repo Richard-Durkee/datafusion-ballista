@@ -1767,6 +1767,23 @@ pub struct RegisterExecutorResult {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NegotiateTaskDeliveryParams {
+    #[prost(message, optional, tag = "1")]
+    pub metadata: ::core::option::Option<ExecutorRegistration>,
+    /// The modes the executor can use, most preferred first.
+    #[prost(enumeration = "TaskDeliveryMode", repeated, tag = "2")]
+    pub offered: ::prost::alloc::vec::Vec<i32>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NegotiateTaskDeliveryResult {
+    /// The mode the executor must use: the first offered mode the scheduler
+    /// accepts.
+    #[prost(enumeration = "TaskDeliveryMode", tag = "1")]
+    pub chosen: i32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HeartBeatParams {
     #[prost(string, tag = "1")]
     pub executor_id: ::prost::alloc::string::String,
@@ -2333,6 +2350,40 @@ impl SketchType {
         }
     }
 }
+/// How the scheduler gets tasks to an executor. See `TaskDelivery` in
+/// `ballista_core::config`.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TaskDeliveryMode {
+    Unspecified = 0,
+    /// The executor serves ExecutorGrpc and the scheduler calls it.
+    Push = 1,
+    /// The executor polls the scheduler with PollWork.
+    Pull = 2,
+}
+impl TaskDeliveryMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TASK_DELIVERY_MODE_UNSPECIFIED",
+            Self::Push => "TASK_DELIVERY_MODE_PUSH",
+            Self::Pull => "TASK_DELIVERY_MODE_PULL",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TASK_DELIVERY_MODE_UNSPECIFIED" => Some(Self::Unspecified),
+            "TASK_DELIVERY_MODE_PUSH" => Some(Self::Push),
+            "TASK_DELIVERY_MODE_PULL" => Some(Self::Pull),
+            _ => None,
+        }
+    }
+}
 /// Generated client implementations.
 pub mod scheduler_grpc_client {
     #![allow(
@@ -2472,6 +2523,38 @@ pub mod scheduler_grpc_client {
                     GrpcMethod::new(
                         "ballista.protobuf.SchedulerGrpc",
                         "RegisterExecutor",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Called by an executor before it registers or polls, to agree on how it
+        /// receives tasks. Fails with FAILED_PRECONDITION when the scheduler accepts
+        /// none of the offered modes.
+        pub async fn negotiate_task_delivery(
+            &mut self,
+            request: impl tonic::IntoRequest<super::NegotiateTaskDeliveryParams>,
+        ) -> std::result::Result<
+            tonic::Response<super::NegotiateTaskDeliveryResult>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/ballista.protobuf.SchedulerGrpc/NegotiateTaskDelivery",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "ballista.protobuf.SchedulerGrpc",
+                        "NegotiateTaskDelivery",
                     ),
                 );
             self.inner.unary(req, path, codec).await
@@ -2803,6 +2886,16 @@ pub mod scheduler_grpc_server {
             tonic::Response<super::RegisterExecutorResult>,
             tonic::Status,
         >;
+        /// Called by an executor before it registers or polls, to agree on how it
+        /// receives tasks. Fails with FAILED_PRECONDITION when the scheduler accepts
+        /// none of the offered modes.
+        async fn negotiate_task_delivery(
+            &self,
+            request: tonic::Request<super::NegotiateTaskDeliveryParams>,
+        ) -> std::result::Result<
+            tonic::Response<super::NegotiateTaskDeliveryResult>,
+            tonic::Status,
+        >;
         /// Push-based task scheduler will only leverage this interface
         /// rather than the PollWork interface to report executor states
         async fn heart_beat_from_executor(
@@ -3036,6 +3129,55 @@ pub mod scheduler_grpc_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = RegisterExecutorSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/ballista.protobuf.SchedulerGrpc/NegotiateTaskDelivery" => {
+                    #[allow(non_camel_case_types)]
+                    struct NegotiateTaskDeliverySvc<T: SchedulerGrpc>(pub Arc<T>);
+                    impl<
+                        T: SchedulerGrpc,
+                    > tonic::server::UnaryService<super::NegotiateTaskDeliveryParams>
+                    for NegotiateTaskDeliverySvc<T> {
+                        type Response = super::NegotiateTaskDeliveryResult;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::NegotiateTaskDeliveryParams>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SchedulerGrpc>::negotiate_task_delivery(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = NegotiateTaskDeliverySvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

@@ -46,13 +46,14 @@ use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool, TrackConsume
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::prelude::SessionConfig;
 
-use ballista_core::config::{LogRotationPolicy, TaskSchedulingPolicy};
+use ballista_core::config::{LogRotationPolicy, TaskDelivery, TaskSchedulingPolicy};
 use ballista_core::error::BallistaError;
 use ballista_core::execution_plans::PipelinedRegistry;
 use ballista_core::extension::{EndpointOverrideFn, SessionConfigExt};
 use ballista_core::serde::protobuf::executor_resource::Resource;
 use ballista_core::serde::protobuf::{
     ExecutorRegistration, ExecutorResource, ExecutorSpecification, ExecutorStoppedParams,
+    NegotiateTaskDeliveryParams, TaskDeliveryMode,
     scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::serde::{
@@ -448,6 +449,10 @@ pub struct ExecutorProcessConfig {
     pub vcores: usize,
     /// Task scheduling policy (pull-staged or push-staged).
     pub task_scheduling_policy: TaskSchedulingPolicy,
+    /// The task delivery modes this executor offers the scheduler, most
+    /// preferred first. The scheduler picks the first one it accepts. Empty
+    /// offers only the mode that matches `task_scheduling_policy`.
+    pub task_delivery: Vec<TaskDelivery>,
     /// Directory for storing log files.
     pub log_dir: Option<String>,
     /// Directory for storing temporary shuffle data.
@@ -559,6 +564,7 @@ impl Default for ExecutorProcessConfig {
             graceful_shutdown_timeout_seconds: 10,
             vcores: std::thread::available_parallelism().unwrap().get(),
             task_scheduling_policy: Default::default(),
+            task_delivery: vec![],
             log_dir: None,
             work_dir: None,
             special_mod_log_level: "INFO".into(),
@@ -667,7 +673,6 @@ async fn start_executor_process_inner(
     } else {
         opt.vcores
     };
-    let task_scheduling_policy = opt.task_scheduling_policy;
     let executor_id = opt.executor_id.clone();
     info!(
         "Ballista Executor v{BALLISTA_VERSION} (DataFusion v{DATAFUSION_VERSION}) starting ..."
@@ -675,7 +680,14 @@ async fn start_executor_process_inner(
     info!("Executor id: {executor_id}");
     info!("Executor working directory: {work_dir}");
     info!("Executor vcores (default: available CPU cores): {vcores}");
-    info!("Executor scheduling policy: {task_scheduling_policy:?}");
+    info!(
+        "Executor task delivery offered: [{}]",
+        offered_task_delivery(&opt)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     let executor_meta = structure_executor_metadata(&opt, vcores as u32);
 
@@ -916,7 +928,13 @@ async fn start_executor_process_inner(
         .max_encoding_message_size(opt.grpc_max_encoding_message_size as usize)
         .max_decoding_message_size(opt.grpc_max_decoding_message_size as usize);
 
-    let scheduler_policy = opt.task_scheduling_policy;
+    let task_delivery = negotiate_task_delivery_with_retry(
+        &mut scheduler,
+        &executor.metadata,
+        &offered_task_delivery(&opt),
+        connect_timeout,
+    )
+    .await?;
     let job_data_ttl_seconds = opt.job_data_ttl_seconds;
 
     // Graceful shutdown notification
@@ -963,12 +981,12 @@ async fn start_executor_process_inner(
     // unobserved.
     let health = opt.health.clone();
 
-    // Starting main executor process based on the TaskSchedulingPolicy
+    // Starting main executor process based on the negotiated task delivery
     //
-    // PushStaged => starting new executor_server that waits for tasks from the schedule
-    // PullStaged => executor is polling the scheduler when it is idle
-    match scheduler_policy {
-        TaskSchedulingPolicy::PushStaged => {
+    // Push => starting new executor_server that waits for tasks from the scheduler
+    // Pull => executor is polling the scheduler when it is idle
+    match task_delivery {
+        TaskDelivery::Push => {
             service_handlers.push(
                 // If there is executor registration error during startup, return the error and stop early.
                 executor_server::startup(
@@ -983,7 +1001,7 @@ async fn start_executor_process_inner(
                 .await?,
             );
         }
-        _ => {
+        TaskDelivery::Pull => {
             start_pull_heartbeater(
                 scheduler.clone(),
                 executor.clone(),
@@ -1409,6 +1427,144 @@ pub async fn satisfy_dir_ttl(
     Ok(false)
 }
 
+/// The task delivery modes the executor offers, most preferred first.
+fn offered_task_delivery(opt: &ExecutorProcessConfig) -> Vec<TaskDelivery> {
+    if opt.task_delivery.is_empty() {
+        vec![TaskDelivery::for_policy(opt.task_scheduling_policy)]
+    } else {
+        opt.task_delivery.clone()
+    }
+}
+
+/// Like [`negotiate_task_delivery`], but retries while the scheduler cannot
+/// answer, for up to `timeout_seconds`, like the first connection to the
+/// scheduler. With `timeout_seconds` 0 it makes one attempt, as the
+/// connection does.
+async fn negotiate_task_delivery_with_retry<C>(
+    scheduler: &mut SchedulerGrpcClient<C>,
+    metadata: &ExecutorRegistration,
+    offered: &[TaskDelivery],
+    timeout_seconds: u64,
+) -> Result<TaskDelivery, BallistaError>
+where
+    C: tonic::client::GrpcService<tonic::body::Body>,
+    C::Error: Into<tonic::codegen::StdError>,
+    C::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <C::ResponseBody as tonic::codegen::Body>::Error:
+        Into<tonic::codegen::StdError> + Send,
+{
+    if timeout_seconds == 0 {
+        return negotiate_task_delivery(scheduler, metadata, offered).await;
+    }
+    let deadline = time::Instant::now() + Duration::from_secs(timeout_seconds);
+    loop {
+        let attempt = time::timeout_at(
+            deadline,
+            negotiate_task_delivery(scheduler, metadata, offered),
+        )
+        .await;
+        match attempt {
+            Ok(Err(e)) if is_retryable(&e) && time::Instant::now() < deadline => {
+                warn!("Task delivery negotiation failed ({e}); retrying ...");
+                let wake =
+                    (time::Instant::now() + Duration::from_millis(500)).min(deadline);
+                time::sleep_until(wake).await;
+                if time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+            }
+            Ok(result) => return result,
+            Err(_) => {
+                return Err(BallistaError::GrpcConnectionError(format!(
+                    "Task delivery negotiation did not finish within {timeout_seconds}s"
+                )));
+            }
+        }
+    }
+}
+
+/// Whether a failed negotiation is worth retrying: the scheduler could not
+/// answer, as opposed to answering no.
+fn is_retryable(error: &BallistaError) -> bool {
+    matches!(
+        error,
+        BallistaError::GrpcError(status) if matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                // A client-side request timeout.
+                | tonic::Code::Cancelled
+                | tonic::Code::Unknown
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::ResourceExhausted
+                | tonic::Code::Aborted
+        )
+    )
+}
+
+/// Asks the scheduler which of the `offered` delivery modes to use.
+///
+/// A scheduler that predates `NegotiateTaskDelivery` answers `Unimplemented`.
+/// The executor then uses its most preferred mode, as it did before
+/// negotiation existed, and the scheduler's policy has to match it.
+pub(crate) async fn negotiate_task_delivery<C>(
+    scheduler: &mut SchedulerGrpcClient<C>,
+    metadata: &ExecutorRegistration,
+    offered: &[TaskDelivery],
+) -> Result<TaskDelivery, BallistaError>
+where
+    C: tonic::client::GrpcService<tonic::body::Body>,
+    C::Error: Into<tonic::codegen::StdError>,
+    C::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <C::ResponseBody as tonic::codegen::Body>::Error:
+        Into<tonic::codegen::StdError> + Send,
+{
+    let Some(&preferred) = offered.first() else {
+        return Err(BallistaError::Configuration(
+            "the executor offers no task delivery mode".to_string(),
+        ));
+    };
+    let offered_modes: Vec<String> = offered.iter().map(ToString::to_string).collect();
+    let params = NegotiateTaskDeliveryParams {
+        metadata: Some(metadata.clone()),
+        offered: offered
+            .iter()
+            .map(|delivery| TaskDeliveryMode::from(*delivery).into())
+            .collect(),
+    };
+    match scheduler.negotiate_task_delivery(params).await {
+        Ok(response) => {
+            let chosen = TaskDeliveryMode::try_from(response.into_inner().chosen)
+                .ok()
+                .and_then(|mode| TaskDelivery::try_from(mode).ok())
+                .filter(|chosen| offered.contains(chosen));
+            match chosen {
+                Some(chosen) => {
+                    info!(
+                        "Scheduler chose {chosen} task delivery (offered [{}])",
+                        offered_modes.join(", ")
+                    );
+                    Ok(chosen)
+                }
+                None => Err(BallistaError::General(format!(
+                    "the scheduler chose a task delivery mode that was not offered (offered [{}])",
+                    offered_modes.join(", ")
+                ))),
+            }
+        }
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            warn!(
+                "The scheduler does not negotiate task delivery; using {preferred}, \
+                 which must match the scheduler's --scheduler-policy"
+            );
+            Ok(preferred)
+        }
+        Err(status) => {
+            error!("Task delivery negotiation failed: {}", status.message());
+            Err(BallistaError::from(status))
+        }
+    }
+}
+
 /// Structuring executor's metadata to start the main process
 pub fn structure_executor_metadata(
     options: &Arc<ExecutorProcessConfig>,
@@ -1467,10 +1623,12 @@ mod tests {
 
     use super::ExecutorProcessConfig;
     use super::clean_shuffle_data_loop;
+    use super::is_retryable;
     use super::remove_job_data;
     use super::structure_executor_metadata;
     use ballista_core::BALLISTA_PROTOCOL_VERSION;
     use ballista_core::JobId;
+    use ballista_core::error::BallistaError;
     use ballista_core::ids::new_instance_id;
     use ballista_core::serde::protobuf::executor_resource::Resource;
     use std::fs;
@@ -1494,6 +1652,17 @@ mod tests {
 
         drop(owner);
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn negotiation_retries_only_when_the_scheduler_cannot_answer() {
+        let status = |code| BallistaError::from(tonic::Status::new(code, "x"));
+        assert!(is_retryable(&status(tonic::Code::Unavailable)));
+        assert!(is_retryable(&status(tonic::Code::DeadlineExceeded)));
+        assert!(is_retryable(&status(tonic::Code::Cancelled)));
+        assert!(!is_retryable(&status(tonic::Code::FailedPrecondition)));
+        assert!(!is_retryable(&status(tonic::Code::InvalidArgument)));
+        assert!(!is_retryable(&BallistaError::General("x".to_string())));
     }
 
     #[test]

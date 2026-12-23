@@ -1406,7 +1406,8 @@ mod test {
         ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorStoppedParams,
         ExecutorStoppedResult, FailedJob, GetJobMetricsParams, GetJobMetricsResult,
         GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
-        JobStatus, PipelinedPartitionLocation, PollWorkParams, PollWorkResult, QueuedJob,
+        JobStatus, NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult,
+        PipelinedPartitionLocation, PollWorkParams, PollWorkResult, QueuedJob,
         RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
         RemoveSessionResult, RunningJob, SuccessfulJob, UpdateTaskStatusParams,
         UpdateTaskStatusResult, execute_query_result, job_status,
@@ -1605,6 +1606,13 @@ mod test {
             &self,
             _: Request<RegisterExecutorParams>,
         ) -> GrpcResult<RegisterExecutorResult> {
+            not_called()
+        }
+
+        async fn negotiate_task_delivery(
+            &self,
+            _: Request<NegotiateTaskDeliveryParams>,
+        ) -> GrpcResult<NegotiateTaskDeliveryResult> {
             not_called()
         }
 
