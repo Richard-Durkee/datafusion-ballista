@@ -57,8 +57,9 @@ every second; nothing registers anywhere.
   DataFusion Distributed runs a pod's tasks in one DataFusion runtime, so they
   share one pool, which divides it among the operators using it.
 - **Warm timings.** Each query runs once untimed, then the reported number is
-  the mean of 3 timed iterations, as for Trino. `--no-warmup --iterations 2`
-  makes the protocol the same as Ballista's and Spark's.
+  the mean of 3 timed iterations, as for Trino. In the published results,
+  Ballista, Spark and Comet have the mean of 2 iterations including the cold
+  first one. New runs time every engine the same way.
 - **Task counts come from the data.** The planner splits each scan into
   partitions of about 16 MiB of Parquet and spreads them over as many tasks as
   there are workers. A small query may run on the coordinator alone.

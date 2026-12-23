@@ -27,8 +27,9 @@ same way:
 - A query file may hold several statements: q15 creates a view, selects from it
   and drops it, and some TPC-DS files hold two queries. They run in order and are
   timed together, as the Ballista runners time them.
-- Each query runs --iterations times before the next one starts. The first
-  iteration is cold and counts. Results are collected to the driver.
+- With --warmup, every query first runs once, untimed. Then each query runs
+  --iterations times before the next one starts. Results are collected to the
+  driver.
 - With --scale-factor 1000, every TPC-H result's row count is checked against
   tpch_expected_rows.py; a difference fails the query.
 
@@ -193,10 +194,32 @@ def describe_error(e):
     return (f"{first} ... {causes[-1]}" if causes else first)[:2000]
 
 
-def run_query(spark, args, number, statements, expected_rows):
-    """Run one query args.iterations times. Stops at the first failed iteration."""
+def warm_up(spark, args, queries):
+    """Run each query once, untimed. Returns the time or error of each."""
+    warmups = {}
+    for number, statements in queries.items():
+        try:
+            elapsed, _ = execute(spark, args.benchmark, number, statements)
+        except Exception as e:  # noqa: BLE001 - a failed query must not stop the suite
+            warmups[number] = {"elapsed": None, "error": describe_error(e)}
+            log(f"q{number} warm-up FAILED: {warmups[number]['error']}")
+        else:
+            warmups[number] = {"elapsed": round(elapsed, 3), "error": None}
+            log(f"q{number} warm-up: {elapsed:.2f}s")
+    return warmups
+
+
+def run_query(spark, args, number, statements, expected_rows, warmup=None):
+    """Run one query args.iterations times. Stops at the first failed iteration.
+
+    `warmup` is this query's result from warm_up. A query that failed there is
+    not run again.
+    """
     record = {"query": number, "iterations": [], "error": None}
-    for i in range(args.iterations):
+    if warmup is not None:
+        record["warmup"] = warmup
+        record["error"] = warmup["error"]
+    for i in range(0 if record["error"] else args.iterations):
         try:
             elapsed, row_count = execute(spark, args.benchmark, number, statements)
             expected = expected_rows.get(number)
@@ -248,7 +271,12 @@ def main():
     parser.add_argument(
         "--query", help="Comma-separated query numbers to run (default: all)"
     )
-    parser.add_argument("--iterations", type=int, default=2)
+    parser.add_argument("--iterations", type=int, default=3)
+    parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help="Run every query once, untimed, before the timed iterations",
+    )
     parser.add_argument(
         "--scale-factor",
         type=int,
@@ -272,6 +300,7 @@ def main():
         "spark_version": spark.version,
         "benchmark": args.benchmark,
         "iterations": args.iterations,
+        "warmup": args.warmup,
         "row_checks": sorted(expected_rows),
         "spark_conf": {
             k: v
@@ -301,10 +330,18 @@ def main():
         )
         if renames:
             summary["column_renames"] = renames
-        for number in numbers:
-            statements = load_statements(args.queries, number, renames)
+        queries = {n: load_statements(args.queries, n, renames) for n in numbers}
+        warmups = warm_up(spark, args, queries) if args.warmup else {}
+        for number, statements in queries.items():
             summary["queries"].append(
-                run_query(spark, args, number, statements, expected_rows)
+                run_query(
+                    spark,
+                    args,
+                    number,
+                    statements,
+                    expected_rows,
+                    warmups.get(number),
+                )
             )
     except Exception as e:  # noqa: BLE001 - report a setup failure in the summary
         summary["error"] = f"{type(e).__name__}: {e}"[:1000]

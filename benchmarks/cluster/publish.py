@@ -92,9 +92,11 @@ CHART_SERIES = [
 ]
 
 TOTAL_SUBTITLE = "Total time for the 22 queries of a 1 TB (SF1000) benchmark derived from TPC-H. Lower is better."
-TOTAL_NOTE = "Derived from TPC-H, not an official TPC-H result. 32 executors with 8 vCPUs each. Mean of 2 runs including the cold first run."
+TOTAL_NOTE = (
+    "Derived from TPC-H, not an official TPC-H result. 32 executors with 8 vCPUs each."
+)
 PER_QUERY_SUBTITLE = "Time per query in seconds. Lower is better."
-PER_QUERY_NOTE = "Derived from TPC-H, not an official TPC-H result. SF1000, 32 executors with 8 vCPUs each. Mean of 2 runs."
+PER_QUERY_NOTE = "Derived from TPC-H, not an official TPC-H result. SF1000, 32 executors with 8 vCPUs each."
 
 FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif'
 
@@ -228,10 +230,20 @@ def chart_series(results):
                 "label": html.escape(label.format(label=run["label"])),
                 "css": css,
                 "total": compare.total(run),
+                "timing": (run["iterations"], run["warmup"]),
                 "means": {q["query"]: q["mean"] for q in run["queries"]},
             }
         )
     return series
+
+
+def timing(series):
+    """The sentence of a chart's note that says how its times were taken."""
+    if len({s["timing"] for s in series}) > 1:
+        return "The engines were not timed the same way."
+    iterations, warmup = series[0]["timing"]
+    when = "after an untimed warm-up" if warmup else "including the cold first run"
+    return f"Mean of {iterations} runs {when}."
 
 
 def speedup(series, s):
@@ -351,7 +363,7 @@ def total_chart(series):
         "",
         *values,
         "",
-        f'  <text class="note" x="24" y="{height - 14}">{TOTAL_NOTE}</text>',
+        f'  <text class="note" x="24" y="{height - 14}">{TOTAL_NOTE} {timing(series)}</text>',
         "</svg>",
     ]
     return "\n".join(lines) + "\n"
@@ -453,7 +465,7 @@ def per_query_chart(series):
         ],
         "  </g>",
         "",
-        f'  <text class="note" x="24" y="430">{PER_QUERY_NOTE}</text>',
+        f'  <text class="note" x="24" y="430">{PER_QUERY_NOTE} {timing(series)}</text>',
         "</svg>",
     ]
     return "\n".join(lines) + "\n"

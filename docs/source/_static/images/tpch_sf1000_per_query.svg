@@ -153,5 +153,5 @@
     <text class="tick" x="847.5" y="402">Q22</text>
   </g>
 
-  <text class="note" x="24" y="430">Derived from TPC-H, not an official TPC-H result. SF1000, 32 executors with 8 vCPUs each. Mean of 2 runs.</text>
+  <text class="note" x="24" y="430">Derived from TPC-H, not an official TPC-H result. SF1000, 32 executors with 8 vCPUs each. Mean of 2 runs including the cold first run.</text>
 </svg>

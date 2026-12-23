@@ -23,7 +23,8 @@ One column per file, in the order given, with the mean of each query's timed
 iterations in seconds, and a total row. A query that failed in a run shows FAIL,
 or OOM if that is its error, and leaves that run's total out (shown as a dash).
 Column headings are the engine and run name unless given with --label, once per
-file.
+file. --spread adds the fastest and slowest iteration of each query. If the runs
+were not timed the same way, a note under the table says how each one was.
 """
 
 import argparse
@@ -48,7 +49,36 @@ def failure_cell(q):
     return "OOM" if q.get("error") == "OOM" else "FAIL"
 
 
-def rows(runs, labels):
+def timing(run):
+    """How a run's times were taken, or None if its file does not say."""
+    if "iterations" not in run or "warmup" not in run:
+        return None
+    first = (
+        "after an untimed warm-up" if run["warmup"] else "including the cold first one"
+    )
+    return f"mean of {run['iterations']} iterations {first}"
+
+
+def timing_note(runs, labels):
+    """How each run was timed, if they differ or a file does not say."""
+    timings = [timing(run) for run in runs]
+    if len(set(timings)) == 1 and timings[0]:
+        return ""
+    if len(runs) == 1:
+        return ""
+    parts = [f"{label}: {t or 'not recorded'}" for label, t in zip(labels, timings)]
+    may = "May not be" if None in timings else "Not"
+    return f"\n\n{may} timed the same way. " + "; ".join(parts) + "."
+
+
+def time_cell(q, spread):
+    times = q.get("elapsed", [])
+    if spread and len(times) > 1:
+        return f"{q['mean']:.2f} ({min(times):.2f} to {max(times):.2f})"
+    return f"{q['mean']:.2f}"
+
+
+def rows(runs, labels, spread=False):
     """The cells of the table: the headings, one row per query, and the totals."""
     queries = sorted({q["query"] for run in runs for q in run["queries"]})
     by_query = [{q["query"]: q for q in run["queries"]} for run in runs]
@@ -62,7 +92,7 @@ def rows(runs, labels):
                 cells.append(failure_cell(q))
                 complete[i] = False
             else:
-                cells.append(f"{q['mean']:.2f}")
+                cells.append(time_cell(q, spread))
         result.append([str(number)] + cells)
     result.append(
         ["**Total**"]
@@ -71,8 +101,8 @@ def rows(runs, labels):
     return result
 
 
-def table(runs, labels):
-    header, *body = rows(runs, labels)
+def table(runs, labels, spread=False):
+    header, *body = rows(runs, labels, spread)
     rule = ["----:"] + ["-" * max(len(label) + 4, 5) + ":" for label in labels]
     return "\n".join("| " + " | ".join(row) + " |" for row in [header, rule, *body])
 
@@ -88,12 +118,17 @@ def main():
         default=[],
         help="Column heading, once per file in order",
     )
+    parser.add_argument(
+        "--spread",
+        action="store_true",
+        help="Add each query's fastest and slowest iteration",
+    )
     args = parser.parse_args()
     if args.label and len(args.label) != len(args.results):
         sys.exit("give --label once per result file, or not at all")
     runs = [load(p) for p in args.results]
     labels = args.label or [f"{run['engine']} {run['run']}" for run in runs]
-    print(table(runs, labels))
+    print(table(runs, labels, args.spread) + timing_note(runs, labels))
 
 
 if __name__ == "__main__":

@@ -29,8 +29,9 @@ Trino is a useful reference point, but the setup differs from the other
 engines in ways that matter:
 
 - **Warm timings.** Each query runs once untimed, then the reported number
-  is the mean of 3 timed iterations. The other engines include the cold
-  first iteration in their mean.
+  is the mean of 3 timed iterations. In the published results, Ballista,
+  Spark and Comet include the cold first iteration in their mean. New runs
+  time every engine like Trino.
 - **In-memory exchanges.** Trino streams data between stages over the
   network and never writes shuffle files, while Ballista, Spark, and Comet
   materialize every shuffle on disk. Spilling was disabled, so a query

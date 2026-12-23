@@ -32,6 +32,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 # tpcbench imports pyspark.sql.SparkSession at module level.
 pyspark = types.ModuleType("pyspark")
@@ -109,6 +110,45 @@ class TpcbenchTest(unittest.TestCase):
         self.assertEqual(
             [it["row_count"] for it in record["iterations"]], [1, 1]
         )  # the SELECT's rows
+
+    def test_warm_up_is_recorded_and_a_failure_there_is_not_run_again(self):
+        good, bad = FakeSpark(), FakeSpark(fail_marker="select 1")
+        queries = {1: ["select 1"]}
+        warmups = tpcbench.warm_up(good, bench_args(), queries)
+        record = tpcbench.run_query(good, bench_args(), 1, queries[1], {}, warmups[1])
+        self.assertIsNone(record["warmup"]["error"])
+        self.assertEqual(len(record["iterations"]), 2)
+        self.assertEqual(len(good.statements), 3)
+
+        warmups = tpcbench.warm_up(bad, bench_args(), queries)
+        record = tpcbench.run_query(bad, bench_args(), 1, queries[1], {}, warmups[1])
+        self.assertIn("SparkOutOfMemoryError", record["error"])
+        self.assertEqual(len(bad.statements), 1)
+
+    def test_main_warms_up_every_query_first(self):
+        spark = FakeSpark(rows=1)
+        spark.version = "4"
+        spark.stop = lambda: None
+        spark.sparkContext.setLogLevel = lambda level: None
+        conf = types.SimpleNamespace(getAll=lambda: [])
+        spark.sparkContext.getConf = lambda: conf
+        session = mock.MagicMock()
+        session.builder.appName.return_value.getOrCreate.return_value = spark
+        argv = ["tpcbench.py", "--benchmark", "tpch", "--data", "d", "--warmup"]
+        argv += ["--queries", QUERIES_DIR, "--query", "1,6", "--no-check-rows"]
+        with (
+            mock.patch.object(tpcbench, "SparkSession", session),
+            mock.patch.object(tpcbench, "register_tables", lambda *_: {}),
+            mock.patch.object(tpcbench, "column_renames", lambda *_: []),
+            mock.patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            tpcbench.main()
+        self.assertEqual(exit_status.exception.code, 0)
+        q1, q6 = spark.statements[:2]
+        self.assertNotEqual(q1, q6)
+        self.assertEqual(spark.statements, [q1, q6] + [q1] * 3 + [q6] * 3)
 
     def test_every_tpch_query_has_one_select(self):
         for n in range(1, 23):

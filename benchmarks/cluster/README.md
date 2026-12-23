@@ -142,7 +142,7 @@ python3 run.py --engine datafusion-distributed
 
 Each command prints how to follow the queries with `kubectl logs`, then a table
 of the results. A run takes as long as its queries plus a few minutes to start
-the pods; the full TPC-H suite at SF1000 takes 20 to 40 minutes per engine on the
+the pods; the full TPC-H suite at SF1000 takes up to about an hour per engine on the
 default cluster.
 
 For TPC-DS, add `--benchmark tpcds` (Ballista, Spark and Comet). Its query files
@@ -173,19 +173,24 @@ All engines run one query at a time, `--iterations` times each, before going on
 to the next query. The time is the wall-clock time the runner sees, from
 submitting the query to receiving the last row. A query file with several
 statements (q15 creates a view, selects from it, and drops it) is timed as a
-whole.
+whole, except by DataFusion Distributed, which times the select.
 
-- **Ballista, Spark and Comet** report the mean of 2 iterations, including the
-  cold first one.
-- **Trino** runs every query once untimed, then reports the mean of 3 iterations
-  (`--no-warmup` turns the untimed run off). It runs without table statistics
-  unless given `--trino-analyze`, and without spilling unless given
-  `--trino-spill`. See [Trino configuration](../../docs/source/contributors-guide/benchmarking/trino.md)
+For every engine the reported time is the mean of 3 iterations after an untimed
+warm-up run of the query. `--no-warmup` turns the warm-up off, so the first
+iteration is cold and counts. The results keep the time of the warm-up as
+`warmup`. Published results that were timed another way say so.
+
+- **Ballista** warms up each query right before its timed iterations. The other
+  engines first run all the queries once. Ballista's executors keep Parquet
+  footers for one session, and its runner opens a session for each query, so an
+  earlier pass would not warm them.
+
+- **Trino** runs without table statistics unless given `--trino-analyze`, and
+  without spilling unless given `--trino-spill`. See [Trino configuration](../../docs/source/contributors-guide/benchmarking/trino.md)
   for why its numbers are not directly comparable.
-- **DataFusion Distributed** runs every query once untimed, then reports the mean
-  of 3 iterations, like Trino (`--no-warmup` turns the untimed run off). Its
-  workers exchange data in memory, like Trino's, and each pod has a memory pool
-  of 70% of its container, with spilling, like a Ballista executor. See
+- **DataFusion Distributed** has workers that exchange data in memory, like
+  Trino's, and each pod has a memory pool of 70% of its container, with spilling,
+  like a Ballista executor. See
   [DataFusion Distributed configuration](../../docs/source/contributors-guide/benchmarking/datafusion-distributed.md).
 - **Spark, Trino and DataFusion Distributed check the row count** of every TPC-H result at SF1000
   against [`tpch_expected_rows.py`](tpch_expected_rows.py), and fail a query that

@@ -27,6 +27,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,11 +105,10 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run.query_numbers("tpch", "q1a")
 
-    def test_iterations_default_per_engine(self):
-        self.assertEqual(args("--engine", "ballista").iterations, 2)
-        self.assertEqual(args("--engine", "spark").iterations, 2)
-        self.assertEqual(args("--engine", "trino").iterations, 3)
-        self.assertEqual(args("--engine", "datafusion-distributed").iterations, 3)
+    def test_every_engine_is_timed_the_same_way(self):
+        for engine in run.ENGINES:
+            parsed = args("--engine", engine)
+            self.assertEqual((parsed.iterations, parsed.no_warmup), (3, False))
         self.assertEqual(args("--engine", "trino", "--iterations", "1").iterations, 1)
 
     def test_trino_and_datafusion_distributed_run_tpch_only(self):
@@ -264,13 +264,17 @@ class BallistaTest(unittest.TestCase):
         )
         self.assertIn(
             "/opt/ballista/tpch benchmark ballista --format parquet --host tpch-ballista-abc-scheduler"
-            " --port 50050 --path s3://b/tpch --iterations 3 --partitions 256 -c a.b=1"
+            " --port 50050 --path s3://b/tpch --iterations 4 --partitions 256 -c a.b=1"
             " --no-partition-cols -q 1 --output /tmp/out/1 || RC=$?",
             script,
         )
         self.assertIn("-q 6 --output /tmp/out/6", script)
         self.assertEqual(script.count(run.RESULTS_MARKER), 2)
         self.assertTrue(script.endswith("exit $RC"))
+
+    def test_runner_script_without_a_warmup(self):
+        _, _, _, runner, _ = self.manifests("--no-warmup")
+        self.assertIn("--iterations 3 ", containers(runner)[0]["command"][2])
 
     def test_tpcds_uses_the_tpcds_runner(self):
         a = args("--engine", "ballista", "--benchmark", "tpcds", "--partitions", "512")
@@ -326,6 +330,9 @@ class SparkTest(unittest.TestCase):
         tail = command[command.index("/opt/bench/scripts/tpcbench.py") :]
         self.assertEqual(flag_value(tail, "--data"), "s3a://b/tpch")
         self.assertEqual(flag_value(tail, "--query"), "1,3")
+        self.assertIn("--warmup", tail)
+        _, _, _, driver, _ = self.manifests("spark", "--no-warmup")
+        self.assertNotIn("--warmup", containers(driver)[0]["command"])
         names = {m["metadata"]["name"] for m in cluster}
         self.assertEqual(
             names,
@@ -689,6 +696,36 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(lines[3], "| 2 | 2.50 | FAIL |")
         self.assertEqual(lines[4], "| **Total** | **3.50** | - |")
 
+    def test_compare_spread(self):
+        q = {"query": 1, "mean": 2.0, "elapsed": [1.5, 2.5]}
+        lines = compare.table([{"queries": [q]}], ["A"], spread=True).splitlines()
+        self.assertEqual(lines[2], "| 1 | 2.00 (1.50 to 2.50) |")
+
+    def test_compare_says_when_runs_were_timed_differently(self):
+        warm = {"iterations": 3, "warmup": True}
+        cold = {"iterations": 2, "warmup": False}
+        self.assertEqual(compare.timing_note([warm, warm], ["A", "B"]), "")
+        # A blank line ends the table.
+        self.assertTrue(
+            compare.timing_note([warm, cold], ["A", "B"]).startswith("\n\n")
+        )
+        note = compare.timing_note([warm, cold, {}], ["A", "B", "C"])
+        self.assertIn("A: mean of 3 iterations after an untimed warm-up", note)
+        self.assertIn("B: mean of 2 iterations including the cold first one", note)
+        self.assertIn("C: not recorded", note)
+        self.assertIn("May not be timed", note)
+        self.assertIn("May not be timed", compare.timing_note([{}, {}], ["A", "B"]))
+
+    def test_split_warmups(self):
+        queries = [
+            {"query": 1, "iterations": [{"elapsed": t} for t in (5.0, 1.0, 2.0)]},
+            {"query": 2, "iterations": [], "error": "boom"},
+        ]
+        run.split_warmups(queries)
+        result = run.query_result(queries[0])
+        self.assertEqual((result["warmup"], result["elapsed"]), (5.0, [1.0, 2.0]))
+        self.assertEqual(run.query_result(queries[1])["error"], "boom")
+
 
 FAKE_KUBECTL = textwrap.dedent("""\
     #!/usr/bin/env python3
@@ -760,6 +797,7 @@ class EndToEndTest(unittest.TestCase):
                 {
                     "query": 1,
                     "iterations": [
+                        {"elapsed": 20.0, "row_count": 4},
                         {"elapsed": 10.0, "row_count": 4},
                         {"elapsed": 12.0, "row_count": 4},
                     ],
@@ -794,9 +832,20 @@ class EndToEndTest(unittest.TestCase):
                     "error": None,
                     "mean": 11.0,
                     "row_count": 4,
+                    "warmup": 20.0,
                 }
             ],
         )
+        self.assertTrue(results["warmup"])
+
+        # Without a warm-up every iteration is timed.
+        shutil.rmtree(self.results)
+        self.run_cli("--engine", "ballista", "--query", "1", "--no-warmup")
+        (path,) = [p for p in os.listdir(self.results) if p.endswith(".json")]
+        with open(os.path.join(self.results, path)) as f:
+            cold = json.load(f)
+        self.assertFalse(cold["warmup"])
+        self.assertEqual(cold["queries"][0]["elapsed"], [20.0, 10.0, 12.0])
         self.assertTrue(any(p.endswith(".log") for p in os.listdir(self.results)))
 
     def test_datafusion_distributed_run(self):

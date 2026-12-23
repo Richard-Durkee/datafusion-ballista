@@ -29,7 +29,13 @@ import publish
 
 def result(label, means, **fields):
     queries = [{"query": number, "mean": mean} for number, mean in enumerate(means, 1)]
-    return {"label": label, "queries": queries, **fields}
+    return {
+        "iterations": 2,
+        "warmup": False,
+        "label": label,
+        "queries": queries,
+        **fields,
+    }
 
 
 def results(spark, staged, pipelined):
@@ -56,6 +62,18 @@ def bar_heights(svg, css):
         float(height) - publish.BAR_OVERHANG
         for height in re.findall(r'height="([\d.]+)"', block)
     ]
+
+
+class TimingTest(unittest.TestCase):
+    def test_the_note_says_how_the_runs_were_timed(self):
+        old, new = {"timing": (2, False)}, {"timing": (3, True)}
+        self.assertEqual(
+            publish.timing([old, old]), "Mean of 2 runs including the cold first run."
+        )
+        self.assertEqual(
+            publish.timing([new, new]), "Mean of 3 runs after an untimed warm-up."
+        )
+        self.assertIn("not timed the same way", publish.timing([old, new]))
 
 
 class ResultsTableTest(unittest.TestCase):

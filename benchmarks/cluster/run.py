@@ -61,9 +61,7 @@ ENGINES = ["ballista", "spark", "comet", "trino", "datafusion-distributed"]
 
 # The runners print this line, then their JSON summary.
 RESULTS_MARKER = "===RESULTS-JSON-FILE==="
-# Engines whose runner does an untimed warm-up pass and then 3 timed iterations.
-TIMED_AFTER_WARMUP = ("trino", "datafusion-distributed")
-# ... and, as each query finishes, a line with this prefix, so a run that died
+# Engines whose runner prints, as each query finishes, a line with this prefix, so a run that died
 # part way can be recovered from the log.
 QUERY_RESULT_PREFIXES = {
     "spark": "SPARK-QUERY-RESULT ",
@@ -479,6 +477,20 @@ def parse_query_lines(logs, prefix):
     return queries
 
 
+def split_warmups(queries):
+    """Take the first iteration of each query out of the timed ones, as its warm-up.
+
+    Ballista's runner has no warm-up of its own, so it is asked for one iteration
+    more. Executors keep Parquet footers for one session, and the runner opens a
+    session for each query, so only an iteration of the same query fills them.
+    """
+    for q in queries:
+        iterations = q.get("iterations", [])
+        if iterations:
+            q["warmup"] = {"elapsed": iterations[0]["elapsed"], "error": None}
+            q["iterations"] = iterations[1:]
+
+
 def query_result(q):
     """One query in the common results format."""
     times = [it["elapsed"] for it in q.get("iterations", []) if "elapsed" in it]
@@ -551,7 +563,8 @@ def ballista_runner_script(args, run_name, data_path, numbers):
 
     The binary writes its summary to a file, so the script prints it after the
     results marker once the binary exits, whether or not it succeeded. With
-    several --query values the binary runs once per query.
+    several --query values the binary runs once per query. The warm-up is one more
+    iteration of each query, which split_warmups takes out of the results.
     """
     if args.benchmark == "tpch":
         binary = ["/opt/ballista/tpch", "benchmark", "ballista", "--format", "parquet"]
@@ -567,7 +580,7 @@ def ballista_runner_script(args, run_name, data_path, numbers):
         "--path",
         data_path,
         "--iterations",
-        str(args.iterations),
+        str(args.iterations + (0 if args.no_warmup else 1)),
         "--partitions",
         str(args.partitions or args.executors * args.vcores),
     ]
@@ -847,6 +860,8 @@ def spark_manifests(args, cfg, run_name, data_path, numbers):
         submit += ["--query", ",".join(map(str, numbers))]
     if args.no_check_rows:
         submit.append("--no-check-rows")
+    if not args.no_warmup:
+        submit.append("--warmup")
 
     driver = job(
         f"{run_name}-driver",
@@ -1495,6 +1510,7 @@ def run_benchmark(args, cfg):
         "data": data_path,
         "image": image,
         "iterations": args.iterations,
+        "warmup": not args.no_warmup,
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "settings": settings,
     }
@@ -1526,6 +1542,8 @@ def run_benchmark(args, cfg):
             f.write(logs)
         summaries = parse_summaries(logs)
         queries = [q for s in summaries for q in s.get("queries", [])]
+        if args.engine == "ballista" and not args.no_warmup:
+            split_warmups(queries)
         if not queries and args.engine in QUERY_RESULT_PREFIXES:
             queries = parse_query_lines(logs, QUERY_RESULT_PREFIXES[args.engine])
         if args.engine == "ballista":
@@ -1582,8 +1600,13 @@ def parse_args(argv=None):
     parser.add_argument(
         "--iterations",
         type=int,
-        help="Timed iterations of each query (default: 2; 3 for trino and "
-        "datafusion-distributed, after a warm-up run)",
+        default=3,
+        help="Timed iterations of each query (default: 3)",
+    )
+    parser.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="Do not run every query once untimed before the timed iterations",
     )
     parser.add_argument(
         "--executors",
@@ -1707,11 +1730,6 @@ def parse_args(argv=None):
 
     timing = parser.add_argument_group("Trino and DataFusion Distributed")
     timing.add_argument(
-        "--no-warmup",
-        action="store_true",
-        help="Do not run each query once untimed before the timed iterations",
-    )
-    timing.add_argument(
         "--query-timeout",
         type=int,
         default=3600,
@@ -1719,8 +1737,6 @@ def parse_args(argv=None):
     )
 
     args = parser.parse_args(argv)
-    if args.iterations is None:
-        args.iterations = 3 if args.engine in TIMED_AFTER_WARMUP else 2
     if args.engine in ("trino", "datafusion-distributed") and args.benchmark != "tpch":
         parser.error(f"--engine {args.engine} runs TPC-H only")
     if args.engine == "trino" and args.executor_memory_gib < 16:
