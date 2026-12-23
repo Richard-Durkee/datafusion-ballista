@@ -135,8 +135,9 @@ pub(crate) async fn create_single_task_plan(
 }
 
 /// Total size of the files that `plans` scan. A file read by several scans
-/// counts once, and at most its size, and a file split into byte ranges counts the ranges it reads.
-/// Each range counts in full, whatever columns or row groups are read in it.
+/// counts once. A file split into byte ranges counts the distinct ranges read,
+/// at most its size. Each range counts in full, whatever columns or row groups
+/// are read in it.
 fn input_file_bytes<'a>(plans: impl IntoIterator<Item = &'a dyn ExecutionPlan>) -> u64 {
     let mut files = HashMap::new();
     for plan in plans {
