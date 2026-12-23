@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
+use ballista_core::config::TaskDelivery;
+use ballista_core::serde::protobuf::TaskDeliveryMode;
 use ballista_core::shutdown::Shutdown;
 use log::{debug, error, info, warn};
 use tokio_stream::wrappers::ReceiverStream;
@@ -420,7 +422,11 @@ async fn serve_task_stream<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                let params = heartbeat_params(&server.executor, server.metric_collection_policy);
+                let params = heartbeat_params(
+                    &server.executor,
+                    server.metric_collection_policy,
+                    TaskDelivery::Stream,
+                );
                 let message = ExecutorStreamMessage {
                     message: Some(executor_stream_message::Message::Heartbeat(params)),
                     incarnation: String::new(),
@@ -628,8 +634,11 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
     ///
     /// Returns `true` iff any scheduler acknowledged the heartbeat.
     async fn heartbeat(&self) -> bool {
-        let heartbeat_params =
-            heartbeat_params(&self.executor, self.metric_collection_policy);
+        let heartbeat_params = heartbeat_params(
+            &self.executor,
+            self.metric_collection_policy,
+            TaskDelivery::Push,
+        );
         let mut scheduler = self.scheduler_to_register.clone();
         match scheduler
             .heart_beat_from_executor(heartbeat_params.clone())
@@ -1208,6 +1217,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorGrpc
 pub(crate) fn heartbeat_params(
     executor: &Executor,
     policy: ExecutorMetricCollectionPolicy,
+    delivery: TaskDelivery,
 ) -> HeartBeatParams {
     let status = if TERMINATING.load(Ordering::Acquire) {
         executor_status::Status::Terminating(String::default())
@@ -1222,6 +1232,7 @@ pub(crate) fn heartbeat_params(
             status: Some(status),
         }),
         metadata: Some(executor.metadata.clone()),
+        task_delivery: TaskDeliveryMode::from(delivery).into(),
     }
 }
 

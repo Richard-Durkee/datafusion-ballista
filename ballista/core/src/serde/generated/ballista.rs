@@ -1752,6 +1752,10 @@ pub struct PollWorkResult {
     pub tasks: ::prost::alloc::vec::Vec<TaskDefinition>,
     #[prost(message, repeated, tag = "2")]
     pub jobs_to_clean: ::prost::alloc::vec::Vec<CleanJobDataParams>,
+    /// Tasks on this executor to cancel. A pull executor serves no
+    /// ExecutorGrpc, so cancellation reaches it here.
+    #[prost(message, repeated, tag = "3")]
+    pub tasks_to_cancel: ::prost::alloc::vec::Vec<RunningTaskInfo>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1874,6 +1878,11 @@ pub struct HeartBeatParams {
     pub status: ::core::option::Option<ExecutorStatus>,
     #[prost(message, optional, tag = "4")]
     pub metadata: ::core::option::Option<ExecutorRegistration>,
+    /// How this executor receives tasks, so a scheduler that accepts several
+    /// modes registers it the right way from a heartbeat. Unspecified from
+    /// executors that predate it: the scheduler assumes its own policy's mode.
+    #[prost(enumeration = "TaskDeliveryMode", tag = "5")]
+    pub task_delivery: i32,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

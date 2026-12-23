@@ -1200,6 +1200,9 @@ message JobSessionConfig {
 message PollWorkResult {
   repeated TaskDefinition tasks = 1;
   repeated CleanJobDataParams jobs_to_clean = 2;
+  // Tasks on this executor to cancel. A pull executor serves no
+  // ExecutorGrpc, so cancellation reaches it here.
+  repeated RunningTaskInfo tasks_to_cancel = 3;
 }
 
 message RegisterExecutorParams {
@@ -1283,6 +1286,10 @@ message HeartBeatParams {
   repeated ExecutorMetric metrics = 2;
   ExecutorStatus status = 3;
   ExecutorRegistration metadata = 4;
+  // How this executor receives tasks, so a scheduler that accepts several
+  // modes registers it the right way from a heartbeat. Unspecified from
+  // executors that predate it: the scheduler assumes its own policy's mode.
+  TaskDeliveryMode task_delivery = 5;
 }
 
 message HeartBeatResult {

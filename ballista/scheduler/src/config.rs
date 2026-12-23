@@ -125,6 +125,13 @@ pub struct Config {
         help = "The scheduling policy used by the scheduler. Executor configuration must match with scheduler configured policy."
     )]
     pub scheduler_policy: ballista_core::config::TaskSchedulingPolicy,
+    /// Task delivery modes to accept from executors.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Task delivery modes to accept from executors (push, stream, pull). Defaults to the modes of --scheduler-policy: push and stream for push-staged, pull for pull-staged. A push-staged scheduler can also accept pull, to serve push and pull executors at once."
+    )]
+    pub accept_task_delivery: Vec<ballista_core::config::TaskDelivery>,
     /// Event loop buffer size for high throughput systems.
     #[arg(long, default_value_t = 1000, help = "Event loop buffer size. ")]
     pub event_loop_buffer_size: u32,
@@ -351,6 +358,9 @@ pub struct SchedulerConfig {
     pub bind_port: u16,
     /// The task scheduling policy for the scheduler
     pub scheduling_policy: TaskSchedulingPolicy,
+    /// Task delivery modes accepted from executors. Empty accepts the modes
+    /// of `scheduling_policy`; see [`Self::accepted_task_delivery`].
+    pub task_delivery: Vec<TaskDelivery>,
     /// The event loop buffer size. for a system of high throughput, a larger value like 1000000 is recommended
     pub event_loop_buffer_size: u32,
     /// Policy of distributing tasks to available executor slots. For a cluster with single scheduler, round-robin is recommended
@@ -492,6 +502,7 @@ impl Default for SchedulerConfig {
             bind_port: 50050,
             bind_host: "127.0.0.1".into(),
             scheduling_policy: Default::default(),
+            task_delivery: vec![],
             event_loop_buffer_size: 10000,
             task_distribution: Default::default(),
             finished_job_data_clean_up_interval_seconds: 300,
@@ -574,6 +585,38 @@ impl SchedulerConfig {
             );
         }
 
+        // Push and stream executors get their tasks from the vcore inventory
+        // that only push-staged scheduling keeps.
+        if !self.is_push_staged_scheduling()
+            && self
+                .task_delivery
+                .iter()
+                .any(|delivery| *delivery != TaskDelivery::Pull)
+        {
+            return Err(ballista_core::error::BallistaError::Configuration(format!(
+                "a pull-staged scheduler can only accept pull delivery, not [{}]; \
+                 use push-staged scheduling to accept push or stream executors",
+                self.task_delivery
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+
+        if self.is_push_staged_scheduling()
+            && !self
+                .accepted_task_delivery()
+                .iter()
+                .any(|delivery| *delivery != TaskDelivery::Pull)
+        {
+            return Err(ballista_core::error::BallistaError::Configuration(
+                "a push-staged scheduler must accept push or stream delivery; \
+                 use pull-staged scheduling for pull executors only"
+                    .to_string(),
+            ));
+        }
+
         if self.advertise_flight_endpoint.as_deref() == Some("") {
             warn!(
                 "advertise_flight_endpoint is set to an empty string, which is treated \
@@ -596,6 +639,9 @@ impl SchedulerConfig {
 
     /// The task delivery modes this scheduler accepts from executors.
     pub fn accepted_task_delivery(&self) -> Vec<TaskDelivery> {
+        if !self.task_delivery.is_empty() {
+            return self.task_delivery.clone();
+        }
         match self.scheduling_policy {
             // Stream delivery places tasks the same way as push.
             TaskSchedulingPolicy::PushStaged => {
@@ -603,6 +649,12 @@ impl SchedulerConfig {
             }
             TaskSchedulingPolicy::PullStaged => vec![TaskDelivery::Pull],
         }
+    }
+
+    /// Sets the task delivery modes accepted from executors.
+    pub fn with_accepted_task_delivery(mut self, delivery: Vec<TaskDelivery>) -> Self {
+        self.task_delivery = delivery;
+        self
     }
 
     /// Sets the namespace for this scheduler.
@@ -916,6 +968,7 @@ impl TryFrom<Config> for SchedulerConfig {
             bind_port: opt.bind_port,
             bind_host: opt.bind_host,
             scheduling_policy: opt.scheduler_policy,
+            task_delivery: opt.accept_task_delivery,
             event_loop_buffer_size: opt.event_loop_buffer_size,
             task_distribution,
             finished_job_data_clean_up_interval_seconds: opt
@@ -1073,6 +1126,29 @@ mod tests {
         let err = cfg.validate().unwrap_err();
 
         assert!(err.to_string().contains("scheduler_id"));
+    }
+
+    #[test]
+    fn validate_rejects_push_delivery_on_a_pull_scheduler() {
+        let cfg = SchedulerConfig::default()
+            .with_scheduler_policy(TaskSchedulingPolicy::PullStaged)
+            .with_accepted_task_delivery(vec![TaskDelivery::Pull, TaskDelivery::Stream]);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("only accept pull"), "{err}");
+
+        let mixed = SchedulerConfig::default()
+            .with_accepted_task_delivery(vec![TaskDelivery::Push, TaskDelivery::Pull]);
+        mixed.validate().expect("push-staged can accept pull too");
+        let pull_only = SchedulerConfig::default()
+            .with_accepted_task_delivery(vec![TaskDelivery::Pull]);
+        assert!(
+            pull_only.validate().is_err(),
+            "push-staged with nothing to push to"
+        );
+        assert_eq!(
+            mixed.accepted_task_delivery(),
+            vec![TaskDelivery::Push, TaskDelivery::Pull]
+        );
     }
 
     #[cfg(feature = "build-binary")]

@@ -1106,6 +1106,7 @@ async fn start_executor_process_inner(
                 .heart_beat_from_executor(heartbeat_params(
                     &executor,
                     opt.metric_collection_policy,
+                    task_delivery,
                 ))
                 .await
             {
@@ -1244,7 +1245,8 @@ fn start_pull_heartbeater(
     tokio::spawn(async move {
         info!("Starting heartbeater to send metrics to the scheduler periodically");
         while !shutdown.is_shutdown() {
-            let params = heartbeat_params(&executor, metric_collection_policy);
+            let params =
+                heartbeat_params(&executor, metric_collection_policy, TaskDelivery::Pull);
             if let Err(e) = scheduler.heart_beat_from_executor(params).await {
                 warn!("Fail to send heartbeat to the scheduler due to {e:?}");
             }

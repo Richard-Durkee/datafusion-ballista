@@ -159,11 +159,15 @@ pub struct ExecutorManager {
     streams: ExecutorStreams,
     /// Set once the scheduler shuts down: no stream is attached after that.
     streams_closed: Arc<std::sync::atomic::AtomicBool>,
-    /// How each executor receives tasks, when it is not the mode of the
-    /// scheduling policy.
+    /// How each executor receives tasks, when the scheduler accepts more than
+    /// one mode. An executor missing here uses the mode of the scheduling
+    /// policy.
     deliveries: Arc<DashMap<String, TaskDelivery>>,
     /// The process incarnation each stream executor sent in its hello.
     incarnations: Arc<DashMap<String, String>>,
+    /// Per-executor tasks to cancel, for pull executors, sent on their next
+    /// poll.
+    pending_cancels: Arc<DashMap<String, Vec<protobuf::RunningTaskInfo>>>,
     /// Per-executor pending cleanups: job id -> stage ids to remove
     /// (empty stage ids ⇒ remove the whole job dir).
     pending_cleanup_jobs: Arc<DashMap<String, HashMap<JobId, Vec<u32>>>>,
@@ -202,6 +206,7 @@ impl ExecutorManager {
             deliveries: Default::default(),
             incarnations: Default::default(),
             streams_closed: Default::default(),
+            pending_cancels: Default::default(),
             pending_cleanup_jobs: Default::default(),
             grpc_client_config,
         }
@@ -252,7 +257,10 @@ impl ExecutorManager {
     }
 
     /// The executors a pipelined job can be placed on, keyed by id: every
-    /// alive executor, with its metadata and current free vcores.
+    /// alive executor the scheduler pushes tasks to, with its metadata and
+    /// current free vcores. Pull executors are left out: they keep no vcore
+    /// inventory, so counting their vcores would make a job wait for room
+    /// that never frees.
     pub(crate) async fn placement_candidates(
         &self,
     ) -> Result<(
@@ -266,6 +274,7 @@ impl ExecutorManager {
             .await
             .into_iter()
             .filter(|metadata| alive.contains(&metadata.id))
+            .filter(|metadata| self.delivery_of(&metadata.id) != TaskDelivery::Pull)
             .map(|metadata| (metadata.id.clone(), metadata))
             .collect();
         let available = self.cluster_state.available_vcores(Some(&alive)).await?;
@@ -294,6 +303,19 @@ impl ExecutorManager {
                 stage_id: task_info.stage_id as u32,
             });
         }
+
+        // A pull executor has no server to call; it learns of its cancelled
+        // tasks on its next poll.
+        tasks_to_cancel.retain(|executor_id, infos| {
+            if self.delivery_of(executor_id) != TaskDelivery::Pull {
+                return true;
+            }
+            self.pending_cancels
+                .entry(executor_id.clone())
+                .or_default()
+                .append(infos);
+            false
+        });
 
         let executor_manager = self.clone();
         tokio::spawn(async move {
@@ -394,7 +416,7 @@ impl ExecutorManager {
         for executor in alive_executors {
             let job_id_clone = job_id.to_owned().into_inner();
 
-            if self.config.is_push_staged_scheduling() {
+            if self.delivery_of(&executor) != TaskDelivery::Pull {
                 if let Ok(mut client) = self.get_connection(&executor).await {
                     let remove_stage_ids = remove_stage_ids.clone();
                     tokio::spawn(async move {
@@ -519,6 +541,7 @@ impl ExecutorManager {
         self.clients.remove(executor_id);
         self.deliveries.remove(executor_id);
         self.incarnations.remove(executor_id);
+        self.pending_cancels.remove(executor_id);
         if let Some((_, stream)) = self.streams.remove(executor_id) {
             stream.close();
         }
@@ -611,6 +634,17 @@ impl ExecutorManager {
         Ok(res.failed_jobs.into_iter().map(JobId::from).collect())
     }
 
+    /// The tasks to cancel that wait for `executor_id`'s next poll.
+    pub(crate) fn drain_pending_cancels(
+        &self,
+        executor_id: &str,
+    ) -> Vec<protobuf::RunningTaskInfo> {
+        self.pending_cancels
+            .remove(executor_id)
+            .map(|(_, tasks)| tasks)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn drain_pending_cleanup_jobs(
         &self,
         executor_id: &str,
@@ -663,8 +697,9 @@ impl ExecutorManager {
                     Some(executor_status::Status::Terminating(_))
                     | Some(executor_status::Status::Dead(_)) => false,
                     None => {
-                        // If config is poll-based scheduling, treat executors with no status as active
-                        !self.config.is_push_staged_scheduling()
+                        // A poll saves a heartbeat without a status, so treat a
+                        // pull executor with no status as active
+                        self.delivery_of(exec) == TaskDelivery::Pull
                     }
                     _ => false,
                 };

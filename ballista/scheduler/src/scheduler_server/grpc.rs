@@ -32,7 +32,7 @@ use ballista_core::serde::protobuf::{
     HeartBeatParams, HeartBeatResult, JobStatus, KeyValuePair,
     NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult, PollWorkParams,
     PollWorkResult, RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
-    RemoveSessionResult, TaskDefinition, TaskDeliveryMode, TaskStatus,
+    RemoveSessionResult, RunningTaskInfo, TaskDefinition, TaskDeliveryMode, TaskStatus,
     UpdateTaskStatusParams, UpdateTaskStatusResult, execute_query_failure_result,
     execute_query_result, executor_metric::Metric, executor_stream_message, task_status,
 };
@@ -333,10 +333,17 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
         &self,
         request: Request<PollWorkParams>,
     ) -> Result<Response<PollWorkResult>, Status> {
-        if self.state.config.is_push_staged_scheduling() {
-            error!("Poll work interface is not supported for push-based task scheduling");
+        if !self
+            .state
+            .config
+            .accepted_task_delivery()
+            .contains(&TaskDelivery::Pull)
+        {
+            error!(
+                "Poll work interface is not supported: this scheduler does not accept pull delivery"
+            );
             return Err(tonic::Status::failed_precondition(
-                "Bad request because poll work is not supported for push-based task scheduling",
+                "Bad request because this scheduler does not accept pull delivery",
             ));
         }
         let remote_addr = extract_connect_info(&request);
@@ -349,6 +356,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             trace!("Received poll_work request for {metadata:?}");
             check_protocol_version(&metadata)?;
             let executor_id = metadata.id.clone();
+            self.state
+                .executor_manager
+                .set_delivery(&executor_id, TaskDelivery::Pull);
 
             // It's not necessary.
             // It's only for the scheduler to have a picture of the whole executor cluster.
@@ -368,7 +378,19 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
                     .save_executor_metadata(metadata)
                     .await
                     .map_err(executor_registration_error)?;
+                // Again, in case the executor was removed in between, which
+                // forgets its delivery.
+                self.state
+                    .executor_manager
+                    .set_delivery(&executor_id, TaskDelivery::Pull);
             }
+            // Taken before tasks are bound, so a cancel in this response never
+            // targets a task in it, which the executor would start after
+            // cancelling.
+            let tasks_to_cancel = self
+                .state
+                .executor_manager
+                .drain_pending_cancels(&executor_id);
 
             self.update_task_status(&executor_id, task_status)
                 .await
@@ -425,11 +447,17 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
                 })
                 .collect();
             let tasks = self
-                .fit_tasks_in_response(&executor_id, tasks, &jobs_to_clean)
+                .fit_tasks_in_response(
+                    &executor_id,
+                    tasks,
+                    &jobs_to_clean,
+                    &tasks_to_cancel,
+                )
                 .await;
             Ok(Response::new(PollWorkResult {
                 tasks,
                 jobs_to_clean,
+                tasks_to_cancel,
             }))
         } else {
             warn!("Received invalid executor poll_work request");
@@ -459,9 +487,23 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
                 os_info: metadata.os_info.unwrap().into(),
             };
 
+            if !self
+                .state
+                .config
+                .accepted_task_delivery()
+                .contains(&TaskDelivery::Push)
+            {
+                return Err(Status::failed_precondition(
+                    "this scheduler does not accept push delivery",
+                ));
+            }
+            let executor_id = metadata.id.clone();
             self.do_register_executor(metadata)
                 .await
                 .map_err(executor_registration_error)?;
+            self.state
+                .executor_manager
+                .set_delivery(&executor_id, TaskDelivery::Push);
 
             Ok(Response::new(RegisterExecutorResult { success: true }))
         } else {
@@ -530,6 +572,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
             metrics,
             status,
             metadata,
+            task_delivery,
         } = request.into_inner();
         trace!("Received heart beat request for {:?}", executor_id);
 
@@ -568,17 +611,46 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
 
                 // A pull-based executor can heartbeat before its first poll.
                 // Register it the way a poll would, without the vcore
-                // inventory that only push-based scheduling uses.
-                if self.state.config.is_push_staged_scheduling() {
+                // inventory that only push-based scheduling uses. An executor
+                // that predates `task_delivery` uses this scheduler's mode.
+                // An executor that predates `task_delivery` and has polled
+                // already is a pull executor.
+                let delivery = TaskDeliveryMode::try_from(task_delivery)
+                    .ok()
+                    .and_then(|mode| TaskDelivery::try_from(mode).ok())
+                    .unwrap_or_else(|| {
+                        self.state.executor_manager.delivery_of(&executor_id)
+                    });
+                if !self
+                    .state
+                    .config
+                    .accepted_task_delivery()
+                    .contains(&delivery)
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "this scheduler does not accept {delivery} delivery"
+                    )));
+                }
+                if delivery != TaskDelivery::Pull {
                     self.do_register_executor(metadata)
                         .await
                         .map_err(executor_registration_error)?;
+                    self.state
+                        .executor_manager
+                        .set_delivery(&executor_id, delivery);
                 } else {
+                    self.state
+                        .executor_manager
+                        .set_delivery(&executor_id, delivery);
                     self.state
                         .executor_manager
                         .save_executor_metadata(metadata)
                         .await
                         .map_err(executor_registration_error)?;
+                    // Again, as in `poll_work`.
+                    self.state
+                        .executor_manager
+                        .set_delivery(&executor_id, delivery);
                 }
             } else {
                 return Err(Status::invalid_argument(format!(
@@ -1198,12 +1270,14 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
         executor_id: &str,
         tasks: Vec<TaskDefinition>,
         jobs_to_clean: &[CleanJobDataParams],
+        tasks_to_cancel: &[RunningTaskInfo],
     ) -> Vec<TaskDefinition> {
         if tasks.is_empty() {
             return tasks;
         }
         let limit = self.state.config.grpc_server_max_encoding_message_size as usize;
-        let cleanup_len = jobs_to_clean.iter().map(framed_len).sum();
+        let cleanup_len = jobs_to_clean.iter().map(framed_len).sum::<usize>()
+            + tasks_to_cancel.iter().map(framed_len).sum::<usize>();
         let (kept, returned) = split_tasks_to_fit(tasks, cleanup_len, limit);
         let (too_large, returned): (Vec<_>, Vec<_>) = returned
             .into_iter()
@@ -1345,6 +1419,7 @@ mod test {
             PollWorkResult {
                 tasks: tasks.to_vec(),
                 jobs_to_clean: cleanup.clone(),
+                tasks_to_cancel: vec![],
             }
             .encoded_len()
         };
@@ -1382,6 +1457,158 @@ mod test {
         ));
 
         assert_eq!(status.code(), Code::AlreadyExists);
+    }
+
+    fn mixed_config() -> SchedulerConfig {
+        SchedulerConfig::default().with_accepted_task_delivery(vec![
+            ballista_core::config::TaskDelivery::Push,
+            ballista_core::config::TaskDelivery::Stream,
+            ballista_core::config::TaskDelivery::Pull,
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_pull_executor_gets_its_cancelled_tasks_on_the_next_poll()
+    -> Result<(), BallistaError> {
+        let pull_staged = SchedulerConfig::default().with_scheduler_policy(
+            ballista_core::config::TaskSchedulingPolicy::PullStaged,
+        );
+        for config in [pull_staged, mixed_config()] {
+            let scheduler = test_scheduler_server(test_cluster_context(), config).await?;
+            let poll = || {
+                Request::new(PollWorkParams {
+                    metadata: Some(executor_registration(
+                        "puller",
+                        BALLISTA_PROTOCOL_VERSION,
+                    )),
+                    num_free_vcores: 0,
+                    task_status: vec![],
+                })
+            };
+            scheduler.poll_work(poll()).await.expect("first poll");
+
+            scheduler
+                .state
+                .executor_manager
+                .cancel_running_tasks(vec![
+                    crate::state::execution_graph::RunningTaskInfo {
+                        task_id: 7,
+                        job_id: "job".into(),
+                        stage_id: 1,
+                        executor_id: "puller".to_owned(),
+                    },
+                ])
+                .await?;
+
+            let cancelled = scheduler
+                .poll_work(poll())
+                .await
+                .expect("second poll")
+                .into_inner()
+                .tasks_to_cancel;
+            assert_eq!(cancelled.len(), 1);
+            assert_eq!((cancelled[0].stage_id, cancelled[0].task_id), (1, 7));
+
+            let again = scheduler.poll_work(poll()).await.expect("third poll");
+            assert!(again.into_inner().tasks_to_cancel.is_empty(), "sent once");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_polling_executor_on_a_mixed_scheduler_is_alive_but_not_pushed_to()
+    -> Result<(), BallistaError> {
+        let scheduler =
+            test_scheduler_server(test_cluster_context(), mixed_config()).await?;
+        scheduler
+            .poll_work(Request::new(PollWorkParams {
+                metadata: Some(executor_registration(
+                    "puller",
+                    BALLISTA_PROTOCOL_VERSION,
+                )),
+                num_free_vcores: 0,
+                task_status: vec![],
+            }))
+            .await
+            .expect("poll");
+        let manager = &scheduler.state.executor_manager;
+        // A poll saves a heartbeat without a status.
+        assert!(manager.get_alive_executors().contains("puller"));
+        let (executors, _) = manager.placement_candidates().await?;
+        assert!(
+            !executors.contains_key("puller"),
+            "pipelined placement must not count a pull executor's vcores"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_mixed_scheduler_serves_polls() -> Result<(), BallistaError> {
+        let scheduler =
+            test_scheduler_server(test_cluster_context(), mixed_config()).await?;
+        scheduler
+            .poll_work(Request::new(PollWorkParams {
+                metadata: Some(executor_registration(
+                    "puller",
+                    BALLISTA_PROTOCOL_VERSION,
+                )),
+                num_free_vcores: 1,
+                task_status: vec![],
+            }))
+            .await
+            .expect("a scheduler that accepts pull serves PollWork");
+        assert_eq!(
+            scheduler.state.executor_manager.delivery_of("puller"),
+            ballista_core::config::TaskDelivery::Pull
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pull_heartbeat_on_a_mixed_scheduler_stays_out_of_the_vcore_inventory()
+    -> Result<(), BallistaError> {
+        let scheduler =
+            test_scheduler_server(test_cluster_context(), mixed_config()).await?;
+        let heartbeat = |id: &str, delivery: TaskDeliveryMode| HeartBeatParams {
+            executor_id: id.to_owned(),
+            metrics: vec![],
+            status: Some(ExecutorStatus {
+                status: Some(executor_status::Status::Active("".to_string())),
+            }),
+            metadata: Some(executor_registration(id, BALLISTA_PROTOCOL_VERSION)),
+            task_delivery: delivery.into(),
+        };
+        scheduler
+            .heart_beat_from_executor(Request::new(heartbeat(
+                "puller",
+                TaskDeliveryMode::Pull,
+            )))
+            .await
+            .expect("pull heartbeat");
+        scheduler
+            .heart_beat_from_executor(Request::new(heartbeat(
+                "pusher",
+                TaskDeliveryMode::Push,
+            )))
+            .await
+            .expect("push heartbeat");
+
+        // Only the push executor has vcores the scheduler pushes tasks into.
+        let (_, available) = scheduler
+            .state
+            .executor_manager
+            .placement_candidates()
+            .await?;
+        let ids: Vec<&str> = available.iter().map(|a| a.executor_id.as_str()).collect();
+        assert_eq!(ids, vec!["pusher"]);
+        assert!(
+            scheduler
+                .state
+                .executor_manager
+                .get_alive_executors()
+                .contains("puller")
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1539,6 +1766,7 @@ mod test {
                 status: Some(executor_status::Status::Active("".to_string())),
             }),
             metadata: Some(exec_meta.clone()),
+            task_delivery: 0,
         });
         scheduler
             .heart_beat_from_executor(request)
@@ -1578,6 +1806,7 @@ mod test {
                         status: Some(status),
                     }),
                     metadata: Some(exec_meta.clone()),
+                    task_delivery: 0,
                 }))
                 .await
                 .expect("Received error response");
@@ -1774,6 +2003,7 @@ mod test {
                 status: Some(executor_status::Status::Active("".to_string())),
             }),
             metadata: Some(meta),
+            task_delivery: 0,
         });
         let status = scheduler
             .heart_beat_from_executor(request)
@@ -1794,6 +2024,7 @@ mod test {
                 status: Some(executor_status::Status::Active("".to_string())),
             }),
             metadata: None,
+            task_delivery: 0,
         });
         let status = scheduler
             .heart_beat_from_executor(request)
@@ -1860,6 +2091,7 @@ mod test {
                 status: Some(executor_status::Status::Active("".to_string())),
             }),
             metadata: Some(exec_meta.clone()),
+            task_delivery: 0,
         });
 
         let _response = scheduler

@@ -1264,12 +1264,14 @@ class JobSessionConfig(_message.Message):
     def __init__(self, session_id: _Optional[str] = ..., configs: _Optional[_Iterable[_Union[KeyValuePair, _Mapping]]] = ...) -> None: ...
 
 class PollWorkResult(_message.Message):
-    __slots__ = ("tasks", "jobs_to_clean")
+    __slots__ = ("tasks", "jobs_to_clean", "tasks_to_cancel")
     TASKS_FIELD_NUMBER: _ClassVar[int]
     JOBS_TO_CLEAN_FIELD_NUMBER: _ClassVar[int]
+    TASKS_TO_CANCEL_FIELD_NUMBER: _ClassVar[int]
     tasks: _containers.RepeatedCompositeFieldContainer[TaskDefinition]
     jobs_to_clean: _containers.RepeatedCompositeFieldContainer[CleanJobDataParams]
-    def __init__(self, tasks: _Optional[_Iterable[_Union[TaskDefinition, _Mapping]]] = ..., jobs_to_clean: _Optional[_Iterable[_Union[CleanJobDataParams, _Mapping]]] = ...) -> None: ...
+    tasks_to_cancel: _containers.RepeatedCompositeFieldContainer[RunningTaskInfo]
+    def __init__(self, tasks: _Optional[_Iterable[_Union[TaskDefinition, _Mapping]]] = ..., jobs_to_clean: _Optional[_Iterable[_Union[CleanJobDataParams, _Mapping]]] = ..., tasks_to_cancel: _Optional[_Iterable[_Union[RunningTaskInfo, _Mapping]]] = ...) -> None: ...
 
 class RegisterExecutorParams(_message.Message):
     __slots__ = ("metadata",)
@@ -1340,16 +1342,18 @@ class NegotiateTaskDeliveryResult(_message.Message):
     def __init__(self, chosen: _Optional[_Union[TaskDeliveryMode, str]] = ...) -> None: ...
 
 class HeartBeatParams(_message.Message):
-    __slots__ = ("executor_id", "metrics", "status", "metadata")
+    __slots__ = ("executor_id", "metrics", "status", "metadata", "task_delivery")
     EXECUTOR_ID_FIELD_NUMBER: _ClassVar[int]
     METRICS_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     METADATA_FIELD_NUMBER: _ClassVar[int]
+    TASK_DELIVERY_FIELD_NUMBER: _ClassVar[int]
     executor_id: str
     metrics: _containers.RepeatedCompositeFieldContainer[ExecutorMetric]
     status: ExecutorStatus
     metadata: ExecutorRegistration
-    def __init__(self, executor_id: _Optional[str] = ..., metrics: _Optional[_Iterable[_Union[ExecutorMetric, _Mapping]]] = ..., status: _Optional[_Union[ExecutorStatus, _Mapping]] = ..., metadata: _Optional[_Union[ExecutorRegistration, _Mapping]] = ...) -> None: ...
+    task_delivery: TaskDeliveryMode
+    def __init__(self, executor_id: _Optional[str] = ..., metrics: _Optional[_Iterable[_Union[ExecutorMetric, _Mapping]]] = ..., status: _Optional[_Union[ExecutorStatus, _Mapping]] = ..., metadata: _Optional[_Union[ExecutorRegistration, _Mapping]] = ..., task_delivery: _Optional[_Union[TaskDeliveryMode, str]] = ...) -> None: ...
 
 class HeartBeatResult(_message.Message):
     __slots__ = ("reregister",)

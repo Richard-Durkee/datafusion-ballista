@@ -205,7 +205,21 @@ where
                 let PollWorkResult {
                     tasks,
                     jobs_to_clean,
+                    tasks_to_cancel,
                 } = result.into_inner();
+
+                for task in tasks_to_cancel {
+                    if let Err(e) = executor
+                        .cancel_task(
+                            task.job_id.clone().into(),
+                            task.stage_id as usize,
+                            task.task_id as usize,
+                        )
+                        .await
+                    {
+                        error!("Error cancelling task {task:?}: {e:?}");
+                    }
+                }
                 active_job = !tasks.is_empty() || reported_status;
 
                 // Clean up any state related to the listed jobs
@@ -677,6 +691,7 @@ mod tests {
             Ok(Response::new(PollWorkResult {
                 tasks: self.task.lock().take().into_iter().collect(),
                 jobs_to_clean: vec![],
+                tasks_to_cancel: vec![],
             }))
         }
 
