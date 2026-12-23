@@ -24,10 +24,14 @@
 # run, and its worst run is shown next to it, so the report says how noisy that
 # night's runner was.
 #
+# The report also compares what each query did, such as the bytes it scanned and
+# shuffled, which does not depend on the runner. That part is left out if a
+# build's summary has no such counters.
+#
 # The report goes to the run summary. Slower queries are reported, not failed
 # on, until we know how much the times vary between nights. The job fails, and
-# files an issue, when a query fails in the candidate but passed in the
-# baseline.
+# files an issue, when a query passed in the baseline but fails in the candidate
+# or returns a different number of rows.
 
 name: TPC-DS nightly performance
 
@@ -40,7 +44,7 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: "Baseline commit (default: main as it was 24 hours ago)"
+        description: "Baseline commit (default: main as it was 26 hours ago)"
         required: false
         default: ""
       scale_factor:
@@ -86,7 +90,9 @@ jobs:
           if [[ -n "$BASELINE_INPUT" ]]; then
             BASELINE=$(git rev-parse --verify "${BASELINE_INPUT}^{commit}")
           else
-            BASELINE=$(git rev-list -1 --first-parent --before="24 hours ago" HEAD)
+            # More than a day, so that no commit is left out when a run starts
+            # later than the one before it.
+            BASELINE=$(git rev-list -1 --first-parent --before="26 hours ago" HEAD)
           fi
           CANDIDATE=$(git rev-parse HEAD)
           echo "baseline=$BASELINE" >> "$GITHUB_OUTPUT"
@@ -109,7 +115,7 @@ jobs:
         if: steps.baseline.outputs.skipped == 'false'
         uses: ./.github/actions/setup-builder
 
-      - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 #2.9.2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 #2.9.3
         if: steps.baseline.outputs.skipped == 'false'
         with:
           shared-key: tpcds-perf
@@ -125,7 +131,8 @@ jobs:
           build() {
             local src=$1 dest=$2
             # One target directory for both, so the dependencies the two
-            # commits share are compiled once.
+            # commits share are compiled once. The baseline is checked out
+            # after the first build, so its files are newer and get rebuilt.
             (cd "$src" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
               cargo build --profile release-nonlto --locked \
                 -p ballista-scheduler \
@@ -177,15 +184,18 @@ jobs:
             local cluster="$src/ci/scripts/ballista_cluster.sh"
             BALLISTA_BIN_DIR="$RUNNER_TEMP/$build" "$cluster" start
             # From the build's own checkout, because the runner reads the
-            # query files relative to the working directory. The same settings
-            # as the TPC-DS correctness suite. A failed query is recorded in the
-            # summary and compared, so it must not end the loop.
+            # query files relative to the working directory. One partition per
+            # task keeps the counters in the job metrics the same between runs
+            # of a build. A failed query is recorded in the summary and
+            # compared, so it must not end the loop.
             (cd "$src" && "$RUNNER_TEMP/$build/tpcds" \
               --host 127.0.0.1 --port 50050 \
               --path "$DATA_DIR" \
               --partitions 16 \
+              --iterations 2 \
               --output "$out" \
-              -c datafusion.optimizer.prefer_hash_join=false) \
+              -c datafusion.optimizer.prefer_hash_join=false \
+              -c ballista.scheduler.max_partitions_per_task=1) \
               || echo "Some queries failed on the $build build"
             BALLISTA_BIN_DIR="$RUNNER_TEMP/$build" "$cluster" stop
             mv "$CLUSTER_DIR/scheduler.log" "$out/" || true
@@ -238,6 +248,10 @@ jobs:
           name: tpcds-perf-results
           path: results
 
+      - name: Test the comparison script
+        working-directory: ci/scripts
+        run: python3 -m unittest -v test_compare_tpc_runs
+
       - name: Write the report
         # Exits non-zero when a query failed in the candidate only, which
         # fails the job and files the nightly issue below.
@@ -262,7 +276,8 @@ jobs:
   report_nightly_failure:
     name: Report Nightly Failure
     needs: [measure, report]
-    if: failure() && github.event_name == 'schedule' && github.repository == 'apache/datafusion-ballista'
+    # A job that hits its time limit counts as cancelled, not failed.
+    if: (failure() || needs.measure.result == 'cancelled') && github.event_name == 'schedule' && github.repository == 'apache/datafusion-ballista'
     runs-on: ubuntu-latest
     permissions:
       issues: write
