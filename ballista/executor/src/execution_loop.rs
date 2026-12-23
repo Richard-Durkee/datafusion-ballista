@@ -570,11 +570,11 @@ mod tests {
     use ballista_core::serde::protobuf::{
         CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
         CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
-        ExecuteQueryResult, ExecutorRegistration, ExecutorStoppedParams,
-        ExecutorStoppedResult, GetJobMetricsParams, GetJobMetricsResult,
-        GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
-        NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult, PollWorkParams,
-        PollWorkResult, RegisterExecutorParams, RegisterExecutorResult,
+        ExecuteQueryResult, ExecutorCommand, ExecutorRegistration, ExecutorStoppedParams,
+        ExecutorStoppedResult, ExecutorStreamMessage, GetJobMetricsParams,
+        GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult, HeartBeatParams,
+        HeartBeatResult, NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult,
+        PollWorkParams, PollWorkResult, RegisterExecutorParams, RegisterExecutorResult,
         RemoveSessionParams, RemoveSessionResult, ShuffleWritePartition, TaskDefinition,
         UpdateTaskStatusParams, UpdateTaskStatusResult,
     };
@@ -684,6 +684,15 @@ mod tests {
             &self,
             _: Request<RegisterExecutorParams>,
         ) -> GrpcResult<RegisterExecutorResult> {
+            not_called()
+        }
+
+        type OpenExecutorStreamStream = BoxStream<ExecutorCommand>;
+
+        async fn open_executor_stream(
+            &self,
+            _: Request<tonic::Streaming<ExecutorStreamMessage>>,
+        ) -> GrpcResult<Self::OpenExecutorStreamStream> {
             not_called()
         }
 

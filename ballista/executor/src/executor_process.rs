@@ -1001,6 +1001,20 @@ async fn start_executor_process_inner(
                 .await?,
             );
         }
+        TaskDelivery::Stream => {
+            service_handlers.push(
+                executor_server::startup_stream(
+                    scheduler.clone(),
+                    opt.clone(),
+                    executor.clone(),
+                    default_codec,
+                    stop_send,
+                    &shutdown_notification,
+                    health,
+                )
+                .await?,
+            );
+        }
         TaskDelivery::Pull => {
             start_pull_heartbeater(
                 scheduler.clone(),

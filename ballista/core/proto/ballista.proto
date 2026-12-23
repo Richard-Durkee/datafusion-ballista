@@ -1218,6 +1218,52 @@ enum TaskDeliveryMode {
   TASK_DELIVERY_MODE_PUSH = 1;
   // The executor polls the scheduler with PollWork.
   TASK_DELIVERY_MODE_PULL = 2;
+  // The executor opens OpenExecutorStream and the scheduler sends tasks and
+  // other requests down it, so the executor needs no inbound port for them.
+  // Its Flight port still serves shuffle reads.
+  TASK_DELIVERY_MODE_STREAM = 3;
+}
+
+// A message from an executor on its OpenExecutorStream stream.
+message ExecutorStreamMessage {
+  oneof message {
+    // The first message on the stream: who the executor is.
+    ExecutorRegistration hello = 1;
+    // Sent every heartbeat interval, in place of HeartBeatFromExecutor.
+    HeartBeatParams heartbeat = 2;
+    // The answer to an ExecutorCommand with the same command_id.
+    ExecutorCommandReply reply = 3;
+  }
+  // Sent with the hello: an id that is new each time the executor process
+  // starts. A process that restarts with a fixed executor id and the same
+  // address is told apart from a reconnect by it.
+  string incarnation = 4;
+}
+
+// A request from the scheduler to an executor on its OpenExecutorStream
+// stream. Each one carries the parameters of the ExecutorGrpc call it stands
+// for.
+message ExecutorCommand {
+  uint64 command_id = 1;
+  oneof command {
+    LaunchMultiTaskParams launch_multi_task = 2;
+    CancelTasksParams cancel_tasks = 3;
+    RemoveJobDataParams remove_job_data = 4;
+    StopExecutorParams stop_executor = 5;
+  }
+}
+
+message ExecutorCommandReply {
+  uint64 command_id = 1;
+  oneof result {
+    LaunchMultiTaskResult launch_multi_task = 2;
+    CancelTasksResult cancel_tasks = 3;
+    RemoveJobDataResult remove_job_data = 4;
+    StopExecutorResult stop_executor = 5;
+    // The command failed; the message the ExecutorGrpc call would have
+    // returned as its status.
+    string error = 6;
+  }
 }
 
 message NegotiateTaskDeliveryParams {
@@ -1510,6 +1556,11 @@ service SchedulerGrpc {
   // receives tasks. Fails with FAILED_PRECONDITION when the scheduler accepts
   // none of the offered modes.
   rpc NegotiateTaskDelivery (NegotiateTaskDeliveryParams) returns (NegotiateTaskDeliveryResult) {}
+
+  // Opened by an executor that negotiated stream delivery. It registers the
+  // executor, carries its heartbeats up and the scheduler's requests down,
+  // and stays open for the life of the executor.
+  rpc OpenExecutorStream (stream ExecutorStreamMessage) returns (stream ExecutorCommand) {}
 
   // Push-based task scheduler will only leverage this interface
   // rather than the PollWork interface to report executor states

@@ -18,6 +18,7 @@
 use std::time::Duration;
 
 use ballista_core::JobId;
+use ballista_core::config::TaskDelivery;
 use ballista_core::error::BallistaError;
 use ballista_core::error::Result;
 use ballista_core::serde::protobuf;
@@ -29,12 +30,14 @@ use crate::cluster::{BoundTask, ClusterState, ClusterStateEventStream, ExecutorS
 use crate::config::SchedulerConfig;
 
 use crate::state::execution_graph::RunningTaskInfo;
+use crate::state::executor_stream::{CommandItem, ExecutorStream};
 use crate::state::task_manager::JobInfoCache;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::protobuf::executor_grpc_client::ExecutorGrpcClient;
 use ballista_core::serde::protobuf::{
-    CancelTasksParams, ExecutorHeartbeat, MultiTaskDefinition, RemoveJobDataParams,
-    StopExecutorParams, executor_status,
+    CancelTasksParams, CancelTasksResult, ExecutorHeartbeat, LaunchMultiTaskParams,
+    LaunchMultiTaskResult, MultiTaskDefinition, RemoveJobDataParams, StopExecutorParams,
+    executor_command, executor_command_reply, executor_status,
 };
 use ballista_core::serde::scheduler::{ExecutorData, ExecutorMetadata};
 
@@ -49,6 +52,92 @@ use std::sync::Arc;
 use tonic::transport::Channel;
 
 type ExecutorClients = Arc<DashMap<String, ExecutorGrpcClient<Channel>>>;
+type ExecutorStreams = Arc<DashMap<String, Arc<ExecutorStream>>>;
+
+/// How the scheduler reaches one executor: by calling its `ExecutorGrpc`
+/// server, or down the stream the executor opened.
+enum ExecutorConnection {
+    Rpc(ExecutorGrpcClient<Channel>),
+    Stream(Arc<ExecutorStream>),
+}
+
+impl ExecutorConnection {
+    async fn launch_multi_task(
+        &mut self,
+        params: LaunchMultiTaskParams,
+    ) -> Result<LaunchMultiTaskResult> {
+        match self {
+            Self::Rpc(client) => Ok(client.launch_multi_task(params).await?.into_inner()),
+            Self::Stream(stream) => {
+                match stream
+                    .call(executor_command::Command::LaunchMultiTask(params))
+                    .await?
+                {
+                    executor_command_reply::Result::LaunchMultiTask(result) => Ok(result),
+                    other => Err(unexpected_reply(other)),
+                }
+            }
+        }
+    }
+
+    async fn cancel_tasks(
+        &mut self,
+        params: CancelTasksParams,
+    ) -> Result<CancelTasksResult> {
+        match self {
+            Self::Rpc(client) => Ok(client.cancel_tasks(params).await?.into_inner()),
+            Self::Stream(stream) => {
+                match stream
+                    .call(executor_command::Command::CancelTasks(params))
+                    .await?
+                {
+                    executor_command_reply::Result::CancelTasks(result) => Ok(result),
+                    other => Err(unexpected_reply(other)),
+                }
+            }
+        }
+    }
+
+    async fn remove_job_data(&mut self, params: RemoveJobDataParams) -> Result<()> {
+        match self {
+            Self::Rpc(client) => {
+                client.remove_job_data(params).await?;
+                Ok(())
+            }
+            Self::Stream(stream) => {
+                match stream
+                    .call(executor_command::Command::RemoveJobData(params))
+                    .await?
+                {
+                    executor_command_reply::Result::RemoveJobData(_) => Ok(()),
+                    other => Err(unexpected_reply(other)),
+                }
+            }
+        }
+    }
+
+    async fn stop_executor(&mut self, params: StopExecutorParams) -> Result<()> {
+        match self {
+            Self::Rpc(client) => {
+                client.stop_executor(params).await?;
+                Ok(())
+            }
+            Self::Stream(stream) => {
+                match stream
+                    .call(executor_command::Command::StopExecutor(params))
+                    .await?
+                {
+                    executor_command_reply::Result::StopExecutor(_) => Ok(()),
+                    other => Err(unexpected_reply(other)),
+                }
+            }
+        }
+    }
+}
+
+fn unexpected_reply(reply: executor_command_reply::Result) -> BallistaError {
+    BallistaError::Internal(format!("unexpected reply from executor: {reply:?}"))
+}
 
 /// Manages executor lifecycle and communication for the Ballista scheduler.
 ///
@@ -66,6 +155,15 @@ pub struct ExecutorManager {
     config: Arc<SchedulerConfig>,
     /// Cached gRPC clients for communicating with executors.
     clients: ExecutorClients,
+    /// Open streams of executors that use stream delivery, by executor id.
+    streams: ExecutorStreams,
+    /// Set once the scheduler shuts down: no stream is attached after that.
+    streams_closed: Arc<std::sync::atomic::AtomicBool>,
+    /// How each executor receives tasks, when it is not the mode of the
+    /// scheduling policy.
+    deliveries: Arc<DashMap<String, TaskDelivery>>,
+    /// The process incarnation each stream executor sent in its hello.
+    incarnations: Arc<DashMap<String, String>>,
     /// Per-executor pending cleanups: job id -> stage ids to remove
     /// (empty stage ids ⇒ remove the whole job dir).
     pending_cleanup_jobs: Arc<DashMap<String, HashMap<JobId, Vec<u32>>>>,
@@ -100,6 +198,10 @@ impl ExecutorManager {
             cluster_state,
             config,
             clients: Default::default(),
+            streams: Default::default(),
+            deliveries: Default::default(),
+            incarnations: Default::default(),
+            streams_closed: Default::default(),
             pending_cleanup_jobs: Default::default(),
             grpc_client_config,
         }
@@ -196,9 +298,8 @@ impl ExecutorManager {
         let executor_manager = self.clone();
         tokio::spawn(async move {
             for (executor_id, infos) in tasks_to_cancel {
-                if let Ok(mut client) = executor_manager
-                    .get_client(&executor_id, &executor_manager.grpc_client_config)
-                    .await
+                if let Ok(mut client) =
+                    executor_manager.get_connection(&executor_id).await
                 {
                     if let Err(e) = client
                         .cancel_tasks(CancelTasksParams { task_infos: infos })
@@ -294,9 +395,7 @@ impl ExecutorManager {
             let job_id_clone = job_id.to_owned().into_inner();
 
             if self.config.is_push_staged_scheduling() {
-                if let Ok(mut client) =
-                    self.get_client(&executor, &self.grpc_client_config).await
-                {
+                if let Ok(mut client) = self.get_connection(&executor).await {
                     let remove_stage_ids = remove_stage_ids.clone();
                     tokio::spawn(async move {
                         if let Err(err) = client
@@ -395,7 +494,11 @@ impl ExecutorManager {
             metadata.id, specification.total_vcores
         );
 
-        ExecutorManager::test_connectivity(&metadata).await?;
+        // A stream executor has no server to dial; its open stream is the
+        // proof that the scheduler can reach it.
+        if !self.streams.contains_key(&metadata.id) {
+            ExecutorManager::test_connectivity(&metadata).await?;
+        }
 
         self.cluster_state
             .register_executor(metadata, specification)
@@ -411,34 +514,72 @@ impl ExecutorManager {
         reason: Option<String>,
     ) -> Result<()> {
         info!("Removing executor {executor_id}: {reason:?}");
-        // Drop the cached client
+        // Drop the cached client, and close the executor's stream if it has
+        // one. An executor that is still alive reconnects and registers again.
         self.clients.remove(executor_id);
+        self.deliveries.remove(executor_id);
+        self.incarnations.remove(executor_id);
+        if let Some((_, stream)) = self.streams.remove(executor_id) {
+            stream.close();
+        }
         self.cluster_state.remove_executor(executor_id).await
     }
 
     /// Sends a stop request to the specified executor.
     pub async fn stop_executor(&self, executor_id: &str, stop_reason: String) {
         let executor_id = executor_id.to_string();
-        match self
-            .get_client(&executor_id, &self.grpc_client_config)
-            .await
-        {
+        // A stream executor's stop is queued before this returns, so it still
+        // goes out if the executor is removed and its stream closed right
+        // after. Dialing an RPC executor runs on its own task, so a dead
+        // executor doesn't hold up the caller for the connect timeout.
+        let stream = self
+            .streams
+            .get(&executor_id)
+            .map(|stream| stream.value().clone());
+        if let Some(stream) = stream {
+            if let Err(error) = stream.notify(executor_command::Command::StopExecutor(
+                StopExecutorParams {
+                    executor_id: executor_id.clone(),
+                    reason: stop_reason,
+                    force: true,
+                },
+            )) {
+                warn!("Failed to send stop_executor to Executor {executor_id}: {error}");
+            }
+            return;
+        }
+        let manager = self.clone();
+        tokio::task::spawn(async move {
+            manager.stop_executor_by_rpc(executor_id, stop_reason).await
+        });
+    }
+
+    async fn stop_executor_by_rpc(&self, executor_id: String, stop_reason: String) {
+        match self.get_connection(&executor_id).await {
+            Ok(ExecutorConnection::Stream(stream)) => {
+                if let Err(error) = stream.notify(
+                    executor_command::Command::StopExecutor(StopExecutorParams {
+                        executor_id: executor_id.clone(),
+                        reason: stop_reason,
+                        force: true,
+                    }),
+                ) {
+                    warn!(
+                        "Failed to send stop_executor to Executor {executor_id}: {error}"
+                    );
+                }
+            }
             Ok(mut client) => {
-                tokio::task::spawn(async move {
-                    match client
-                        .stop_executor(StopExecutorParams {
-                            executor_id: executor_id.to_string(),
-                            reason: stop_reason,
-                            force: true,
-                        })
-                        .await
-                    {
-                        Err(error) => {
-                            warn!("Failed to send stop_executor rpc due to, {error}");
-                        }
-                        Ok(_value) => {}
-                    }
-                });
+                if let Err(error) = client
+                    .stop_executor(StopExecutorParams {
+                        executor_id: executor_id.to_string(),
+                        reason: stop_reason,
+                        force: true,
+                    })
+                    .await
+                {
+                    warn!("Failed to send stop_executor rpc due to, {error}");
+                }
             }
             Err(_) => {
                 warn!(
@@ -459,16 +600,13 @@ impl ExecutorManager {
         multi_tasks: Vec<MultiTaskDefinition>,
         scheduler_endpoint: String,
     ) -> Result<HashSet<JobId>> {
-        let mut client = self
-            .get_client(executor_id, &self.grpc_client_config)
-            .await?;
+        let mut client = self.get_connection(executor_id).await?;
         let res = client
-            .launch_multi_task(protobuf::LaunchMultiTaskParams {
+            .launch_multi_task(LaunchMultiTaskParams {
                 multi_tasks,
                 scheduler_endpoint,
             })
-            .await?
-            .into_inner();
+            .await?;
 
         Ok(res.failed_jobs.into_iter().map(JobId::from).collect())
     }
@@ -567,6 +705,115 @@ impl ExecutorManager {
                     .then(|| heartbeat.clone())
             })
             .collect::<Vec<_>>()
+    }
+
+    /// Records how `executor_id` receives tasks.
+    pub(crate) fn set_delivery(&self, executor_id: &str, delivery: TaskDelivery) {
+        self.deliveries.insert(executor_id.to_owned(), delivery);
+    }
+
+    /// How `executor_id` receives tasks: as recorded by [`Self::set_delivery`],
+    /// or else the mode of the scheduling policy.
+    pub(crate) fn delivery_of(&self, executor_id: &str) -> TaskDelivery {
+        self.deliveries
+            .get(executor_id)
+            .map(|delivery| *delivery)
+            .unwrap_or_else(|| TaskDelivery::for_policy(self.config.scheduling_policy))
+    }
+
+    /// Closes every open executor stream, for scheduler shutdown. The
+    /// executors see their streams end and reconnect to another scheduler or
+    /// to this one when it is back.
+    pub(crate) fn close_all_streams(&self) {
+        self.streams_closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.streams.retain(|_, stream| {
+            stream.close();
+            false
+        });
+    }
+
+    /// Whether `incarnation` is the one the stream executor last attached
+    /// with, that is whether the same process reconnected.
+    pub(crate) fn same_incarnation(&self, executor_id: &str, incarnation: &str) -> bool {
+        !incarnation.is_empty()
+            && self
+                .incarnations
+                .get(executor_id)
+                .is_some_and(|previous| previous.as_str() == incarnation)
+    }
+
+    pub(crate) fn set_incarnation(&self, executor_id: &str, incarnation: String) {
+        self.incarnations
+            .insert(executor_id.to_owned(), incarnation);
+    }
+
+    /// Whether `stream` is still the open stream of `executor_id`.
+    pub(crate) fn is_current_stream(
+        &self,
+        executor_id: &str,
+        stream: &Arc<ExecutorStream>,
+    ) -> bool {
+        self.streams
+            .get(executor_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, stream))
+    }
+
+    /// Opens a stream for `executor_id`, replacing and closing any stream
+    /// it had. Returns the stream and the receiver its commands go out on.
+    pub(crate) fn attach_stream(
+        &self,
+        executor_id: &str,
+    ) -> (
+        Arc<ExecutorStream>,
+        tokio::sync::mpsc::Receiver<CommandItem>,
+    ) {
+        let (stream, commands) = ExecutorStream::new(std::time::Duration::from_secs(
+            self.grpc_client_config.timeout_seconds.max(1),
+        ));
+        let stream = Arc::new(stream);
+        if let Some(old) = self.streams.insert(executor_id.to_owned(), stream.clone()) {
+            old.close();
+        }
+        self.set_delivery(executor_id, TaskDelivery::Stream);
+        // After shutdown the stream is closed at once, so the executor
+        // reconnects elsewhere instead of holding the server open. Checked
+        // after the insert, so a shutdown that clears the map in between is
+        // still seen.
+        if self
+            .streams_closed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.detach_stream(executor_id, &stream);
+        }
+        (stream, commands)
+    }
+
+    /// Forgets `stream` once the executor's call ends, unless the executor
+    /// has already opened a newer one.
+    pub(crate) fn detach_stream(&self, executor_id: &str, stream: &Arc<ExecutorStream>) {
+        stream.close();
+        self.streams
+            .remove_if(executor_id, |_, current| Arc::ptr_eq(current, stream));
+    }
+
+    /// How to reach `executor_id`: down its stream if it opened one,
+    /// otherwise through its gRPC server.
+    async fn get_connection(&self, executor_id: &str) -> Result<ExecutorConnection> {
+        if let Some(stream) = self.streams.get(executor_id) {
+            return Ok(ExecutorConnection::Stream(stream.clone()));
+        }
+        // A stream executor serves no `ExecutorGrpc`, so dialing it could only
+        // time out, or reach some other process on that port.
+        if self.delivery_of(executor_id) == TaskDelivery::Stream {
+            return Err(BallistaError::GrpcConnectionError(format!(
+                "executor {executor_id} has no open task stream"
+            )));
+        }
+        Ok(ExecutorConnection::Rpc(
+            self.get_client(executor_id, &self.grpc_client_config)
+                .await?,
+        ))
     }
 
     async fn get_client(
@@ -678,6 +925,136 @@ mod tests {
             manager.grpc_client_config.max_message_size,
             32 * 1024 * 1024
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_goes_down_the_stream_of_a_stream_executor() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        let (_stream, mut commands) = manager.attach_stream("executor-1");
+
+        manager
+            .cancel_running_tasks(vec![RunningTaskInfo {
+                task_id: 3,
+                job_id: "job".into(),
+                stage_id: 2,
+                executor_id: "executor-1".to_owned(),
+            }])
+            .await
+            .expect("cancel dispatched");
+
+        let command =
+            tokio::time::timeout(std::time::Duration::from_secs(10), commands.recv())
+                .await
+                .expect("the cancel should reach the stream")
+                .expect("stream open")
+                .expect("not an error");
+        match command.command {
+            Some(executor_command::Command::CancelTasks(params)) => {
+                assert_eq!(params.task_infos.len(), 1);
+                assert_eq!(params.task_infos[0].task_id, 3);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_executor_without_a_stream_is_not_dialed() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        let (stream, _commands) = manager.attach_stream("executor-1");
+        manager.detach_stream("executor-1", &stream);
+
+        let error = match manager.get_connection("executor-1").await {
+            Ok(_) => panic!("a stream executor must not get an RPC client"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("no open task stream"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_removed_executor_stream_is_no_longer_current() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        let (stream, _commands) = manager.attach_stream("executor-1");
+        assert!(manager.is_current_stream("executor-1", &stream));
+        manager
+            .remove_executor("executor-1", None)
+            .await
+            .expect("executor removed");
+        assert!(!manager.is_current_stream("executor-1", &stream));
+    }
+
+    #[tokio::test]
+    async fn only_the_same_process_counts_as_a_reconnect() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        assert!(!manager.same_incarnation("executor-1", "first"));
+        manager.set_incarnation("executor-1", "first".to_owned());
+        assert!(manager.same_incarnation("executor-1", "first"));
+        assert!(!manager.same_incarnation("executor-1", "restarted"));
+        assert!(!manager.same_incarnation("executor-1", ""));
+        manager
+            .remove_executor("executor-1", None)
+            .await
+            .expect("executor removed");
+        assert!(!manager.same_incarnation("executor-1", "first"));
+    }
+
+    #[tokio::test]
+    async fn no_stream_stays_open_after_shutdown() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        manager.close_all_streams();
+        let (_stream, mut commands) = manager.attach_stream("late");
+        assert!(commands.recv().await.is_none(), "a late stream is closed");
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_every_stream() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        let (_a, mut a_commands) = manager.attach_stream("executor-a");
+        let (_b, mut b_commands) = manager.attach_stream("executor-b");
+        manager.close_all_streams();
+        assert!(a_commands.recv().await.is_none());
+        assert!(b_commands.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_stream_replaces_the_old_one() {
+        let manager = ExecutorManager::new(
+            test_cluster_context().cluster_state(),
+            Arc::new(SchedulerConfig::default()),
+        );
+        let (old, mut old_commands) = manager.attach_stream("executor-1");
+        let (new, _new_commands) = manager.attach_stream("executor-1");
+
+        // The old stream is closed, and forgetting it later leaves the new one.
+        assert!(old_commands.recv().await.is_none());
+        manager.detach_stream("executor-1", &old);
+        assert!(Arc::ptr_eq(
+            &manager.streams.get("executor-1").expect("new stream kept"),
+            &new
+        ));
+
+        manager
+            .remove_executor("executor-1", None)
+            .await
+            .expect("executor removed");
+        assert!(manager.streams.is_empty());
     }
 
     #[tokio::test]

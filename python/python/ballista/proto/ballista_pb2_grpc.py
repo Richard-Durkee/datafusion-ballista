@@ -49,6 +49,11 @@ class SchedulerGrpcStub:
                 request_serializer=ballista__pb2.NegotiateTaskDeliveryParams.SerializeToString,
                 response_deserializer=ballista__pb2.NegotiateTaskDeliveryResult.FromString,
                 _registered_method=True)
+        self.OpenExecutorStream = channel.stream_stream(
+                '/ballista.protobuf.SchedulerGrpc/OpenExecutorStream',
+                request_serializer=ballista__pb2.ExecutorStreamMessage.SerializeToString,
+                response_deserializer=ballista__pb2.ExecutorCommand.FromString,
+                _registered_method=True)
         self.HeartBeatFromExecutor = channel.unary_unary(
                 '/ballista.protobuf.SchedulerGrpc/HeartBeatFromExecutor',
                 request_serializer=ballista__pb2.HeartBeatParams.SerializeToString,
@@ -126,6 +131,15 @@ class SchedulerGrpcServicer:
         """Called by an executor before it registers or polls, to agree on how it
         receives tasks. Fails with FAILED_PRECONDITION when the scheduler accepts
         none of the offered modes.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def OpenExecutorStream(self, request_iterator, context):
+        """Opened by an executor that negotiated stream delivery. It registers the
+        executor, carries its heartbeats up and the scheduler's requests down,
+        and stays open for the life of the executor.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -217,6 +231,11 @@ def add_SchedulerGrpcServicer_to_server(servicer, server):
                     servicer.NegotiateTaskDelivery,
                     request_deserializer=ballista__pb2.NegotiateTaskDeliveryParams.FromString,
                     response_serializer=ballista__pb2.NegotiateTaskDeliveryResult.SerializeToString,
+            ),
+            'OpenExecutorStream': grpc.stream_stream_rpc_method_handler(
+                    servicer.OpenExecutorStream,
+                    request_deserializer=ballista__pb2.ExecutorStreamMessage.FromString,
+                    response_serializer=ballista__pb2.ExecutorCommand.SerializeToString,
             ),
             'HeartBeatFromExecutor': grpc.unary_unary_rpc_method_handler(
                     servicer.HeartBeatFromExecutor,
@@ -355,6 +374,33 @@ class SchedulerGrpc:
             '/ballista.protobuf.SchedulerGrpc/NegotiateTaskDelivery',
             ballista__pb2.NegotiateTaskDeliveryParams.SerializeToString,
             ballista__pb2.NegotiateTaskDeliveryResult.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def OpenExecutorStream(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/ballista.protobuf.SchedulerGrpc/OpenExecutorStream',
+            ballista__pb2.ExecutorStreamMessage.SerializeToString,
+            ballista__pb2.ExecutorCommand.FromString,
             options,
             channel_credentials,
             insecure,

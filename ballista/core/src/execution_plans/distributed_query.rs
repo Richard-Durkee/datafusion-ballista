@@ -1403,14 +1403,14 @@ mod test {
     use crate::serde::protobuf::{
         CancelJobParams, CancelJobResult, CleanJobDataParams, CleanJobDataResult,
         CreateUpdateSessionParams, CreateUpdateSessionResult, ExecuteQueryParams,
-        ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorStoppedParams,
-        ExecutorStoppedResult, FailedJob, GetJobMetricsParams, GetJobMetricsResult,
-        GetJobStatusParams, GetJobStatusResult, HeartBeatParams, HeartBeatResult,
-        JobStatus, NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult,
-        PipelinedPartitionLocation, PollWorkParams, PollWorkResult, QueuedJob,
-        RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
-        RemoveSessionResult, RunningJob, SuccessfulJob, UpdateTaskStatusParams,
-        UpdateTaskStatusResult, execute_query_result, job_status,
+        ExecuteQueryResult, ExecuteQuerySuccessResult, ExecutorCommand,
+        ExecutorStoppedParams, ExecutorStoppedResult, ExecutorStreamMessage, FailedJob,
+        GetJobMetricsParams, GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult,
+        HeartBeatParams, HeartBeatResult, JobStatus, NegotiateTaskDeliveryParams,
+        NegotiateTaskDeliveryResult, PipelinedPartitionLocation, PollWorkParams,
+        PollWorkResult, QueuedJob, RegisterExecutorParams, RegisterExecutorResult,
+        RemoveSessionParams, RemoveSessionResult, RunningJob, SuccessfulJob,
+        UpdateTaskStatusParams, UpdateTaskStatusResult, execute_query_result, job_status,
     };
     use crate::utils::GrpcClientConfig;
     use crate::{BALLISTA_VERSION, JobId};
@@ -1606,6 +1606,17 @@ mod test {
             &self,
             _: Request<RegisterExecutorParams>,
         ) -> GrpcResult<RegisterExecutorResult> {
+            not_called()
+        }
+
+        type OpenExecutorStreamStream = Pin<
+            Box<dyn Stream<Item = std::result::Result<ExecutorCommand, Status>> + Send>,
+        >;
+
+        async fn open_executor_stream(
+            &self,
+            _: Request<tonic::Streaming<ExecutorStreamMessage>>,
+        ) -> GrpcResult<Self::OpenExecutorStreamStream> {
             not_called()
         }
 

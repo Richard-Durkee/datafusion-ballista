@@ -40,6 +40,7 @@ class TaskDeliveryMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     TASK_DELIVERY_MODE_UNSPECIFIED: _ClassVar[TaskDeliveryMode]
     TASK_DELIVERY_MODE_PUSH: _ClassVar[TaskDeliveryMode]
     TASK_DELIVERY_MODE_PULL: _ClassVar[TaskDeliveryMode]
+    TASK_DELIVERY_MODE_STREAM: _ClassVar[TaskDeliveryMode]
 BUFFER_MODE_DAM: BufferMode
 SCALAR_OP_NODE_ADD: ScalarOpNode
 SCALAR_OP_NODE_MIN: ScalarOpNode
@@ -54,6 +55,7 @@ SKETCH_TYPE_HLL: SketchType
 TASK_DELIVERY_MODE_UNSPECIFIED: TaskDeliveryMode
 TASK_DELIVERY_MODE_PUSH: TaskDeliveryMode
 TASK_DELIVERY_MODE_PULL: TaskDeliveryMode
+TASK_DELIVERY_MODE_STREAM: TaskDeliveryMode
 
 class BallistaLogicalPlanNode(_message.Message):
     __slots__ = ("cache_node",)
@@ -1280,6 +1282,48 @@ class RegisterExecutorResult(_message.Message):
     SUCCESS_FIELD_NUMBER: _ClassVar[int]
     success: bool
     def __init__(self, success: _Optional[bool] = ...) -> None: ...
+
+class ExecutorStreamMessage(_message.Message):
+    __slots__ = ("hello", "heartbeat", "reply", "incarnation")
+    HELLO_FIELD_NUMBER: _ClassVar[int]
+    HEARTBEAT_FIELD_NUMBER: _ClassVar[int]
+    REPLY_FIELD_NUMBER: _ClassVar[int]
+    INCARNATION_FIELD_NUMBER: _ClassVar[int]
+    hello: ExecutorRegistration
+    heartbeat: HeartBeatParams
+    reply: ExecutorCommandReply
+    incarnation: str
+    def __init__(self, hello: _Optional[_Union[ExecutorRegistration, _Mapping]] = ..., heartbeat: _Optional[_Union[HeartBeatParams, _Mapping]] = ..., reply: _Optional[_Union[ExecutorCommandReply, _Mapping]] = ..., incarnation: _Optional[str] = ...) -> None: ...
+
+class ExecutorCommand(_message.Message):
+    __slots__ = ("command_id", "launch_multi_task", "cancel_tasks", "remove_job_data", "stop_executor")
+    COMMAND_ID_FIELD_NUMBER: _ClassVar[int]
+    LAUNCH_MULTI_TASK_FIELD_NUMBER: _ClassVar[int]
+    CANCEL_TASKS_FIELD_NUMBER: _ClassVar[int]
+    REMOVE_JOB_DATA_FIELD_NUMBER: _ClassVar[int]
+    STOP_EXECUTOR_FIELD_NUMBER: _ClassVar[int]
+    command_id: int
+    launch_multi_task: LaunchMultiTaskParams
+    cancel_tasks: CancelTasksParams
+    remove_job_data: RemoveJobDataParams
+    stop_executor: StopExecutorParams
+    def __init__(self, command_id: _Optional[int] = ..., launch_multi_task: _Optional[_Union[LaunchMultiTaskParams, _Mapping]] = ..., cancel_tasks: _Optional[_Union[CancelTasksParams, _Mapping]] = ..., remove_job_data: _Optional[_Union[RemoveJobDataParams, _Mapping]] = ..., stop_executor: _Optional[_Union[StopExecutorParams, _Mapping]] = ...) -> None: ...
+
+class ExecutorCommandReply(_message.Message):
+    __slots__ = ("command_id", "launch_multi_task", "cancel_tasks", "remove_job_data", "stop_executor", "error")
+    COMMAND_ID_FIELD_NUMBER: _ClassVar[int]
+    LAUNCH_MULTI_TASK_FIELD_NUMBER: _ClassVar[int]
+    CANCEL_TASKS_FIELD_NUMBER: _ClassVar[int]
+    REMOVE_JOB_DATA_FIELD_NUMBER: _ClassVar[int]
+    STOP_EXECUTOR_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    command_id: int
+    launch_multi_task: LaunchMultiTaskResult
+    cancel_tasks: CancelTasksResult
+    remove_job_data: RemoveJobDataResult
+    stop_executor: StopExecutorResult
+    error: str
+    def __init__(self, command_id: _Optional[int] = ..., launch_multi_task: _Optional[_Union[LaunchMultiTaskResult, _Mapping]] = ..., cancel_tasks: _Optional[_Union[CancelTasksResult, _Mapping]] = ..., remove_job_data: _Optional[_Union[RemoveJobDataResult, _Mapping]] = ..., stop_executor: _Optional[_Union[StopExecutorResult, _Mapping]] = ..., error: _Optional[str] = ...) -> None: ...
 
 class NegotiateTaskDeliveryParams(_message.Message):
     __slots__ = ("metadata", "offered")

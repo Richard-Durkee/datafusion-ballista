@@ -1765,6 +1765,87 @@ pub struct RegisterExecutorResult {
     #[prost(bool, tag = "1")]
     pub success: bool,
 }
+/// A message from an executor on its OpenExecutorStream stream.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExecutorStreamMessage {
+    /// Sent with the hello: an id that is new each time the executor process
+    /// starts. A process that restarts with a fixed executor id and the same
+    /// address is told apart from a reconnect by it.
+    #[prost(string, tag = "4")]
+    pub incarnation: ::prost::alloc::string::String,
+    #[prost(oneof = "executor_stream_message::Message", tags = "1, 2, 3")]
+    pub message: ::core::option::Option<executor_stream_message::Message>,
+}
+/// Nested message and enum types in `ExecutorStreamMessage`.
+pub mod executor_stream_message {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Message {
+        /// The first message on the stream: who the executor is.
+        #[prost(message, tag = "1")]
+        Hello(super::ExecutorRegistration),
+        /// Sent every heartbeat interval, in place of HeartBeatFromExecutor.
+        #[prost(message, tag = "2")]
+        Heartbeat(super::HeartBeatParams),
+        /// The answer to an ExecutorCommand with the same command_id.
+        #[prost(message, tag = "3")]
+        Reply(super::ExecutorCommandReply),
+    }
+}
+/// A request from the scheduler to an executor on its OpenExecutorStream
+/// stream. Each one carries the parameters of the ExecutorGrpc call it stands
+/// for.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExecutorCommand {
+    #[prost(uint64, tag = "1")]
+    pub command_id: u64,
+    #[prost(oneof = "executor_command::Command", tags = "2, 3, 4, 5")]
+    pub command: ::core::option::Option<executor_command::Command>,
+}
+/// Nested message and enum types in `ExecutorCommand`.
+pub mod executor_command {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Command {
+        #[prost(message, tag = "2")]
+        LaunchMultiTask(super::LaunchMultiTaskParams),
+        #[prost(message, tag = "3")]
+        CancelTasks(super::CancelTasksParams),
+        #[prost(message, tag = "4")]
+        RemoveJobData(super::RemoveJobDataParams),
+        #[prost(message, tag = "5")]
+        StopExecutor(super::StopExecutorParams),
+    }
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecutorCommandReply {
+    #[prost(uint64, tag = "1")]
+    pub command_id: u64,
+    #[prost(oneof = "executor_command_reply::Result", tags = "2, 3, 4, 5, 6")]
+    pub result: ::core::option::Option<executor_command_reply::Result>,
+}
+/// Nested message and enum types in `ExecutorCommandReply`.
+pub mod executor_command_reply {
+    #[allow(clippy::all)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "2")]
+        LaunchMultiTask(super::LaunchMultiTaskResult),
+        #[prost(message, tag = "3")]
+        CancelTasks(super::CancelTasksResult),
+        #[prost(message, tag = "4")]
+        RemoveJobData(super::RemoveJobDataResult),
+        #[prost(message, tag = "5")]
+        StopExecutor(super::StopExecutorResult),
+        /// The command failed; the message the ExecutorGrpc call would have
+        /// returned as its status.
+        #[prost(string, tag = "6")]
+        Error(::prost::alloc::string::String),
+    }
+}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NegotiateTaskDeliveryParams {
@@ -2361,6 +2442,10 @@ pub enum TaskDeliveryMode {
     Push = 1,
     /// The executor polls the scheduler with PollWork.
     Pull = 2,
+    /// The executor opens OpenExecutorStream and the scheduler sends tasks and
+    /// other requests down it, so the executor needs no inbound port for them.
+    /// Its Flight port still serves shuffle reads.
+    Stream = 3,
 }
 impl TaskDeliveryMode {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2372,6 +2457,7 @@ impl TaskDeliveryMode {
             Self::Unspecified => "TASK_DELIVERY_MODE_UNSPECIFIED",
             Self::Push => "TASK_DELIVERY_MODE_PUSH",
             Self::Pull => "TASK_DELIVERY_MODE_PULL",
+            Self::Stream => "TASK_DELIVERY_MODE_STREAM",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2380,6 +2466,7 @@ impl TaskDeliveryMode {
             "TASK_DELIVERY_MODE_UNSPECIFIED" => Some(Self::Unspecified),
             "TASK_DELIVERY_MODE_PUSH" => Some(Self::Push),
             "TASK_DELIVERY_MODE_PULL" => Some(Self::Pull),
+            "TASK_DELIVERY_MODE_STREAM" => Some(Self::Stream),
             _ => None,
         }
     }
@@ -2558,6 +2645,40 @@ pub mod scheduler_grpc_client {
                     ),
                 );
             self.inner.unary(req, path, codec).await
+        }
+        /// Opened by an executor that negotiated stream delivery. It registers the
+        /// executor, carries its heartbeats up and the scheduler's requests down,
+        /// and stays open for the life of the executor.
+        pub async fn open_executor_stream(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<
+                Message = super::ExecutorStreamMessage,
+            >,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::ExecutorCommand>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/ballista.protobuf.SchedulerGrpc/OpenExecutorStream",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "ballista.protobuf.SchedulerGrpc",
+                        "OpenExecutorStream",
+                    ),
+                );
+            self.inner.streaming(req, path, codec).await
         }
         /// Push-based task scheduler will only leverage this interface
         /// rather than the PollWork interface to report executor states
@@ -2896,6 +3017,22 @@ pub mod scheduler_grpc_server {
             tonic::Response<super::NegotiateTaskDeliveryResult>,
             tonic::Status,
         >;
+        /// Server streaming response type for the OpenExecutorStream method.
+        type OpenExecutorStreamStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::ExecutorCommand, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        /// Opened by an executor that negotiated stream delivery. It registers the
+        /// executor, carries its heartbeats up and the scheduler's requests down,
+        /// and stays open for the life of the executor.
+        async fn open_executor_stream(
+            &self,
+            request: tonic::Request<tonic::Streaming<super::ExecutorStreamMessage>>,
+        ) -> std::result::Result<
+            tonic::Response<Self::OpenExecutorStreamStream>,
+            tonic::Status,
+        >;
         /// Push-based task scheduler will only leverage this interface
         /// rather than the PollWork interface to report executor states
         async fn heart_beat_from_executor(
@@ -3189,6 +3326,55 @@ pub mod scheduler_grpc_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/ballista.protobuf.SchedulerGrpc/OpenExecutorStream" => {
+                    #[allow(non_camel_case_types)]
+                    struct OpenExecutorStreamSvc<T: SchedulerGrpc>(pub Arc<T>);
+                    impl<
+                        T: SchedulerGrpc,
+                    > tonic::server::StreamingService<super::ExecutorStreamMessage>
+                    for OpenExecutorStreamSvc<T> {
+                        type Response = super::ExecutorCommand;
+                        type ResponseStream = T::OpenExecutorStreamStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                tonic::Streaming<super::ExecutorStreamMessage>,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SchedulerGrpc>::open_executor_stream(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = OpenExecutorStreamSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

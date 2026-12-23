@@ -63,6 +63,7 @@ pub mod execution_graph_dot;
 pub mod execution_stage;
 /// Executor registration and management.
 pub mod executor_manager;
+pub(crate) mod executor_stream;
 // Documented in the module itself: outer docs here would make rustdoc
 // resolve the module's intra-doc links from this module instead.
 pub mod pipelined_graph;

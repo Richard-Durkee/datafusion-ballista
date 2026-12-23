@@ -596,7 +596,13 @@ impl SchedulerConfig {
 
     /// The task delivery modes this scheduler accepts from executors.
     pub fn accepted_task_delivery(&self) -> Vec<TaskDelivery> {
-        vec![TaskDelivery::for_policy(self.scheduling_policy)]
+        match self.scheduling_policy {
+            // Stream delivery places tasks the same way as push.
+            TaskSchedulingPolicy::PushStaged => {
+                vec![TaskDelivery::Push, TaskDelivery::Stream]
+            }
+            TaskSchedulingPolicy::PullStaged => vec![TaskDelivery::Pull],
+        }
     }
 
     /// Sets the namespace for this scheduler.

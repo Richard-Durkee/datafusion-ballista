@@ -29,22 +29,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
+use ballista_core::shutdown::Shutdown;
 use log::{debug, error, info, warn};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::transport::server::TcpIncoming;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 use ballista_core::error::BallistaError;
 use ballista_core::execution_plans::PipelinedShuffleWriterExec;
 use ballista_core::extension::EndpointOverrideFn;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
-    CancelTasksParams, CancelTasksResult, ExecutorMetric, ExecutorStatus,
-    HeartBeatParams, LaunchMultiTaskParams, LaunchMultiTaskResult, LaunchTaskParams,
-    LaunchTaskResult, RegisterExecutorParams, RemoveJobDataParams, RemoveJobDataResult,
-    StopExecutorParams, StopExecutorResult, TaskStatus, UpdateTaskStatusParams,
+    CancelTasksParams, CancelTasksResult, ExecutorCommand, ExecutorCommandReply,
+    ExecutorMetric, ExecutorStatus, ExecutorStreamMessage, HeartBeatParams,
+    LaunchMultiTaskParams, LaunchMultiTaskResult, LaunchTaskParams, LaunchTaskResult,
+    RegisterExecutorParams, RemoveJobDataParams, RemoveJobDataResult, StopExecutorParams,
+    StopExecutorResult, TaskStatus, UpdateTaskStatusParams, executor_command,
+    executor_command_reply,
     executor_grpc_server::{ExecutorGrpc, ExecutorGrpcServer},
-    executor_metric, executor_status,
+    executor_metric, executor_status, executor_stream_message,
     scheduler_grpc_client::SchedulerGrpcClient,
 };
 use ballista_core::serde::scheduler::TaskDefinition;
@@ -220,6 +224,274 @@ pub(crate) async fn startup_with_incoming<
     }
 
     Ok(server)
+}
+
+/// First wait between attempts to open the task stream. It doubles after
+/// each failed attempt, up to [`STREAM_RECONNECT_MAX_DELAY`].
+const STREAM_RECONNECT_DELAY: Duration = Duration::from_secs(1);
+
+/// Longest wait between attempts to open the task stream.
+const STREAM_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// Messages buffered for the scheduler on the task stream.
+const STREAM_OUTBOUND_BUFFER: usize = 64;
+
+/// Starts an executor that receives tasks down a stream it opens to the
+/// scheduler, instead of serving `ExecutorGrpc` on a port of its own.
+///
+/// The executor sends a hello with its registration, then a heartbeat every
+/// heartbeat interval, on the stream. The scheduler sends each request it
+/// would otherwise make as an `ExecutorGrpc` call as a numbered command. The
+/// executor runs it with the same handler the gRPC server uses and sends back
+/// the reply with that number. Task statuses still go to the scheduler with
+/// `UpdateTaskStatus`, as in push mode.
+///
+/// When the stream ends, the executor opens it again, backing off between
+/// attempts, which registers it again if the scheduler has dropped it in the
+/// meantime. It gives up when it has had no stream for as long as a push
+/// executor's heartbeats take to fail
+/// [`HEARTBEAT_FAILURE_TERMINATION_THRESHOLD`] times, or at once if the
+/// scheduler refuses it.
+///
+/// The executor needs no inbound port for tasks. Other executors and clients
+/// still read its shuffle output from its Flight port.
+pub(crate) async fn startup_stream<
+    T: 'static + AsLogicalPlan,
+    U: 'static + AsExecutionPlan,
+>(
+    scheduler: SchedulerGrpcClient<Channel>,
+    config: Arc<ExecutorProcessConfig>,
+    executor: Arc<Executor>,
+    codec: BallistaCodec<T, U>,
+    stop_send: mpsc::Sender<bool>,
+    shutdown_noti: &ShutdownNotifier,
+    health: ExecutorHealth,
+) -> Result<ServerHandle, BallistaError> {
+    let channel_buf_size = executor.vcores * 50;
+    let (tx_task, rx_task) = mpsc::channel::<CuratorTaskDefinition>(channel_buf_size);
+    let (tx_task_status, rx_task_status) =
+        mpsc::channel::<CuratorTaskStatus>(channel_buf_size);
+
+    let executor_server = Arc::new(ExecutorServer::new(
+        scheduler.clone(),
+        executor,
+        ExecutorEnv {
+            tx_task,
+            tx_task_status,
+            tx_stop: stop_send,
+        },
+        codec,
+        config.grpc_max_encoding_message_size as usize,
+        config.grpc_max_decoding_message_size as usize,
+        config.override_create_grpc_client_endpoint.clone(),
+        config.metric_collection_policy,
+        health,
+    ));
+
+    TaskRunnerPool::new(executor_server.clone()).start(
+        rx_task,
+        rx_task_status,
+        shutdown_noti,
+    );
+
+    let shutdown = shutdown_noti.subscribe_for_shutdown();
+    let complete = shutdown_noti.shutdown_complete_tx.clone();
+    let heartbeat_interval =
+        Duration::from_secs(config.executor_heartbeat_interval_seconds.max(1));
+    let give_up_after = heartbeat_interval * HEARTBEAT_FAILURE_TERMINATION_THRESHOLD;
+    Ok(tokio::spawn(async move {
+        let result = run_task_stream(
+            scheduler,
+            executor_server,
+            heartbeat_interval,
+            give_up_after,
+            shutdown,
+        )
+        .await;
+        drop(complete);
+        result
+    }))
+}
+
+/// Opens the task stream and serves it, opening it again whenever it ends,
+/// until shutdown.
+async fn run_task_stream<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>(
+    mut scheduler: SchedulerGrpcClient<Channel>,
+    server: Arc<ExecutorServer<T, U>>,
+    heartbeat_interval: Duration,
+    give_up_after: Duration,
+    mut shutdown: Shutdown,
+) -> Result<(), BallistaError> {
+    let mut delay = STREAM_RECONNECT_DELAY;
+    let incarnation = uuid::Uuid::new_v4().to_string();
+    // When the executor last had a stream, or started.
+    let mut connected_at = Instant::now();
+    loop {
+        // A terminating executor must not register again, or the scheduler
+        // would place new tasks on it.
+        if TERMINATING.load(Ordering::Acquire) {
+            shutdown.recv().await;
+            return Ok(());
+        }
+        let (outbound, outbound_receiver) =
+            mpsc::channel::<ExecutorStreamMessage>(STREAM_OUTBOUND_BUFFER);
+        outbound
+            .send(ExecutorStreamMessage {
+                message: Some(executor_stream_message::Message::Hello(
+                    server.executor.metadata.clone(),
+                )),
+                incarnation: incarnation.clone(),
+            })
+            .await
+            .map_err(|_| BallistaError::Internal("task stream closed".to_string()))?;
+        let opened = tokio::select! {
+            opened = scheduler.open_executor_stream(ReceiverStream::new(outbound_receiver)) => opened,
+            _ = shutdown.recv() => return Ok(()),
+        };
+        match opened {
+            Ok(response) => {
+                delay = STREAM_RECONNECT_DELAY;
+                server.health.mark_heartbeat_ok();
+                info!("Opened the task stream to the scheduler");
+                let ended = serve_task_stream(
+                    &server,
+                    response.into_inner(),
+                    outbound,
+                    heartbeat_interval,
+                    &mut shutdown,
+                )
+                .await;
+                if shutdown.is_shutdown() {
+                    return Ok(());
+                }
+                connected_at = Instant::now();
+                server.health.mark_heartbeat_failed();
+                warn!("The task stream to the scheduler ended ({ended})");
+            }
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument
+                ) =>
+            {
+                error!(
+                    "The scheduler refused the task stream: {}",
+                    status.message()
+                );
+                return Err(status.into());
+            }
+            Err(status) => {
+                server.health.mark_heartbeat_failed();
+                if connected_at.elapsed() >= give_up_after {
+                    error!(
+                        "No task stream to the scheduler for {:?}; stopping the executor. \
+                         Last error: {status}",
+                        connected_at.elapsed()
+                    );
+                    return Err(status.into());
+                }
+                warn!("Opening the task stream failed ({status}); retrying in {delay:?}");
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = shutdown.recv() => return Ok(()),
+                }
+                delay = (delay * 2).min(STREAM_RECONNECT_MAX_DELAY);
+                continue;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(STREAM_RECONNECT_DELAY) => {},
+            _ = shutdown.recv() => return Ok(()),
+        }
+    }
+}
+
+/// Serves one open task stream until it ends or the executor shuts down.
+/// Returns why it ended.
+async fn serve_task_stream<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>(
+    server: &Arc<ExecutorServer<T, U>>,
+    mut inbound: Streaming<ExecutorCommand>,
+    outbound: mpsc::Sender<ExecutorStreamMessage>,
+    heartbeat_interval: Duration,
+    shutdown: &mut Shutdown,
+) -> String {
+    let mut heartbeat = tokio::time::interval(heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                let params = heartbeat_params(&server.executor, server.metric_collection_policy);
+                let message = ExecutorStreamMessage {
+                    message: Some(executor_stream_message::Message::Heartbeat(params)),
+                    incarnation: String::new(),
+                };
+                // Never wait here: while the stream is backed up, commands
+                // must still be read. A skipped heartbeat is sent next tick.
+                match outbound.try_send(message) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        warn!("The task stream is backed up; skipping a heartbeat");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return "the stream closed".to_string();
+                    }
+                }
+            }
+            command = inbound.message() => match command {
+                Ok(Some(command)) => {
+                    let server = server.clone();
+                    let outbound = outbound.clone();
+                    tokio::spawn(async move {
+                        let reply = run_command(&server, command).await;
+                        let message = ExecutorStreamMessage {
+                            message: Some(executor_stream_message::Message::Reply(reply)),
+                            incarnation: String::new(),
+                        };
+                        // The scheduler fails the call itself if the stream is gone.
+                        let _ = outbound.send(message).await;
+                    });
+                }
+                Ok(None) => return "the scheduler closed it".to_string(),
+                Err(status) => return status.to_string(),
+            },
+            _ = shutdown.recv() => return "shutdown".to_string(),
+        }
+    }
+}
+
+/// Runs one command from the task stream with the handler of the
+/// `ExecutorGrpc` call it stands for.
+async fn run_command<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>(
+    server: &ExecutorServer<T, U>,
+    command: ExecutorCommand,
+) -> ExecutorCommandReply {
+    use executor_command::Command;
+    use executor_command_reply::Result as Reply;
+    let result = match command.command {
+        Some(Command::LaunchMultiTask(params)) => server
+            .launch_multi_task(Request::new(params))
+            .await
+            .map(|response| Reply::LaunchMultiTask(response.into_inner())),
+        Some(Command::CancelTasks(params)) => server
+            .cancel_tasks(Request::new(params))
+            .await
+            .map(|response| Reply::CancelTasks(response.into_inner())),
+        Some(Command::RemoveJobData(params)) => server
+            .remove_job_data(Request::new(params))
+            .await
+            .map(|response| Reply::RemoveJobData(response.into_inner())),
+        Some(Command::StopExecutor(params)) => server
+            .stop_executor(Request::new(params))
+            .await
+            .map(|response| Reply::StopExecutor(response.into_inner())),
+        None => Err(Status::invalid_argument("empty command")),
+    };
+    ExecutorCommandReply {
+        command_id: command.command_id,
+        result: Some(
+            result.unwrap_or_else(|status| Reply::Error(status.message().to_string())),
+        ),
+    }
 }
 
 async fn register_executor(

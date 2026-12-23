@@ -26,15 +26,15 @@ use ballista_core::serde::protobuf::{
     AvailableVcores, CancelJobParams, CancelJobResult, CleanJobDataParams,
     CleanJobDataResult, CreateUpdateSessionParams, CreateUpdateSessionResult,
     ExecuteQueryFailureResult, ExecuteQueryParams, ExecuteQueryResult,
-    ExecuteQuerySuccessResult, ExecutorHeartbeat, ExecutorRegistration,
-    ExecutorStoppedParams, ExecutorStoppedResult, FailedTask, GetJobMetricsParams,
-    GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult, HeartBeatParams,
-    HeartBeatResult, JobStatus, KeyValuePair, NegotiateTaskDeliveryParams,
-    NegotiateTaskDeliveryResult, PollWorkParams, PollWorkResult, RegisterExecutorParams,
-    RegisterExecutorResult, RemoveSessionParams, RemoveSessionResult, TaskDefinition,
-    TaskDeliveryMode, TaskStatus, UpdateTaskStatusParams, UpdateTaskStatusResult,
-    execute_query_failure_result, execute_query_result, executor_metric::Metric,
-    task_status,
+    ExecuteQuerySuccessResult, ExecutorCommand, ExecutorHeartbeat, ExecutorRegistration,
+    ExecutorStoppedParams, ExecutorStoppedResult, ExecutorStreamMessage, FailedTask,
+    GetJobMetricsParams, GetJobMetricsResult, GetJobStatusParams, GetJobStatusResult,
+    HeartBeatParams, HeartBeatResult, JobStatus, KeyValuePair,
+    NegotiateTaskDeliveryParams, NegotiateTaskDeliveryResult, PollWorkParams,
+    PollWorkResult, RegisterExecutorParams, RegisterExecutorResult, RemoveSessionParams,
+    RemoveSessionResult, TaskDefinition, TaskDeliveryMode, TaskStatus,
+    UpdateTaskStatusParams, UpdateTaskStatusResult, execute_query_failure_result,
+    execute_query_result, executor_metric::Metric, executor_stream_message, task_status,
 };
 use ballista_core::serde::scheduler::ExecutorMetadata;
 use ballista_core::version;
@@ -46,6 +46,7 @@ use log::{debug, error, info, trace, warn};
 use prost::Message;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use tonic::Streaming;
 
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -86,6 +87,9 @@ fn check_protocol_version(metadata: &ExecutorRegistration) -> Result<(), Status>
         BALLISTA_PROTOCOL_VERSION, metadata.ballista_protocol_version,
     )))
 }
+
+/// How long a new executor stream may take to send its hello.
+const STREAM_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The delivery mode for an executor that offers `offered`, most preferred
 /// first: the first one in `accepted`. Offered values this scheduler does not
@@ -138,6 +142,192 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
 {
     type ExecuteQueryPushStream =
         Pin<Box<dyn Stream<Item = Result<GetJobStatusResult, Status>> + Send>>;
+
+    type OpenExecutorStreamStream =
+        Pin<Box<dyn Stream<Item = Result<ExecutorCommand, Status>> + Send>>;
+
+    async fn open_executor_stream(
+        &self,
+        request: Request<Streaming<ExecutorStreamMessage>>,
+    ) -> Result<Response<Self::OpenExecutorStreamStream>, Status> {
+        let remote_addr = extract_connect_info(&request);
+        let mut inbound = request.into_inner();
+        let first = tokio::time::timeout(STREAM_HELLO_TIMEOUT, inbound.message())
+            .await
+            .map_err(|_| {
+                Status::deadline_exceeded("no hello on the executor stream")
+            })??;
+        let Some(ExecutorStreamMessage {
+            message: Some(executor_stream_message::Message::Hello(registration)),
+            incarnation,
+        }) = first
+        else {
+            return Err(Status::invalid_argument(
+                "the first message on an executor stream must be its hello",
+            ));
+        };
+        check_protocol_version(&registration)?;
+        if !self
+            .state
+            .config
+            .accepted_task_delivery()
+            .contains(&TaskDelivery::Stream)
+        {
+            return Err(Status::failed_precondition(format!(
+                "this scheduler ({} scheduling) does not accept stream delivery",
+                self.state.config.scheduling_policy
+            )));
+        }
+        let executor_id = registration.id.clone();
+        let host = registration
+            .host
+            .clone()
+            .or_else(|| remote_addr.map(|addr| addr.ip().to_string()))
+            .ok_or_else(|| Status::invalid_argument("executor host is unknown"))?;
+        let (Some(specification), Some(os_info)) =
+            (registration.specification, registration.os_info)
+        else {
+            return Err(Status::invalid_argument(
+                "executor hello is missing its specification",
+            ));
+        };
+        let metadata = ExecutorMetadata {
+            id: executor_id.clone(),
+            host: host.clone(),
+            port: registration.port as u16,
+            grpc_port: registration.grpc_port as u16,
+            specification: specification.into(),
+            os_info: os_info.into(),
+        };
+
+        let executor_manager = &self.state.executor_manager;
+        // An executor that reconnects before it timed out is still registered,
+        // with its tasks and vcores as they were. One that comes back as
+        // another process, or with other metadata, is a new executor: the old
+        // one is removed first, which fails the tasks it was running.
+        let same_process = executor_manager.same_incarnation(&executor_id, &incarnation);
+        let registered = match executor_manager.get_executor_metadata(&executor_id).await
+        {
+            Ok(existing) if existing == metadata && same_process => true,
+            Ok(_) => {
+                let sender = self
+                    .query_stage_event_loop
+                    .get_sender()
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                self.state
+                    .remove_executor(
+                        &executor_id,
+                        Some("the executor reconnected as a new process".to_string()),
+                        &sender,
+                    )
+                    .await;
+                false
+            }
+            Err(_) => false,
+        };
+        let (stream, commands) = executor_manager.attach_stream(&executor_id);
+        executor_manager.set_incarnation(&executor_id, incarnation);
+        if !executor_manager.is_current_stream(&executor_id, &stream) {
+            return Err(Status::unavailable(
+                "the task stream was replaced, or the scheduler is shutting down",
+            ));
+        }
+        if !registered {
+            if let Err(e) = self.do_register_executor(metadata).await {
+                executor_manager.detach_stream(&executor_id, &stream);
+                return Err(executor_registration_error(e));
+            }
+        } else if let Err(e) = self.revive_offers().await {
+            warn!("Failed to revive offers for reconnected executor {executor_id}: {e}");
+        }
+        info!("Executor {executor_id} opened its task stream from {host}");
+
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let message = match inbound.message().await {
+                    Ok(Some(ExecutorStreamMessage {
+                        message: Some(message),
+                        ..
+                    })) => message,
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {
+                        info!("Executor {executor_id} closed its task stream");
+                        break;
+                    }
+                    Err(status) => {
+                        warn!("Task stream of executor {executor_id} failed: {status}");
+                        break;
+                    }
+                };
+                match message {
+                    executor_stream_message::Message::Heartbeat(mut heartbeat) => {
+                        // A stream that is no longer the executor's, because it
+                        // was removed or reconnected, must not register it
+                        // again: without a stream it would be dialed over RPC.
+                        // Ending it makes the executor reconnect with a hello.
+                        if !server
+                            .state
+                            .executor_manager
+                            .is_current_stream(&executor_id, &stream)
+                        {
+                            info!("Ending a stale task stream of executor {executor_id}");
+                            break;
+                        }
+                        // A heartbeat that registers the executor again needs its
+                        // host, and this request carries no peer address.
+                        if let Some(metadata) = heartbeat.metadata.as_mut() {
+                            metadata.host.get_or_insert_with(|| host.clone());
+                        }
+                        // Handled on its own task, so a slow heartbeat, one
+                        // that registers the executor again, doesn't hold up
+                        // the replies behind it.
+                        let server = server.clone();
+                        let executor_id = executor_id.clone();
+                        let stream = stream.clone();
+                        tokio::spawn(async move {
+                            // A stream heartbeat never registers the executor:
+                            // one removed since its hello reconnects with a
+                            // new hello instead.
+                            let manager = &server.state.executor_manager;
+                            if !manager.is_current_stream(&executor_id, &stream)
+                                || manager
+                                    .get_executor_metadata(&executor_id)
+                                    .await
+                                    .is_err()
+                            {
+                                info!(
+                                    "Ending the task stream of unregistered executor {executor_id}"
+                                );
+                                manager.detach_stream(&executor_id, &stream);
+                                return;
+                            }
+                            if let Err(status) = server
+                                .heart_beat_from_executor(Request::new(heartbeat))
+                                .await
+                            {
+                                warn!(
+                                    "Heartbeat on the task stream of executor {executor_id} failed: {status}"
+                                );
+                            }
+                        });
+                    }
+                    executor_stream_message::Message::Reply(reply) => {
+                        stream.complete(reply)
+                    }
+                    executor_stream_message::Message::Hello(_) => {
+                        warn!("Ignoring a second hello from executor {executor_id}");
+                    }
+                }
+            }
+            server
+                .state
+                .executor_manager
+                .detach_stream(&executor_id, &stream);
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(commands))))
+    }
 
     async fn poll_work(
         &self,

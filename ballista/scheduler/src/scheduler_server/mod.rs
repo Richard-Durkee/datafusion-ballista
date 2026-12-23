@@ -289,6 +289,9 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
     /// current receiver simply ignores once it has already seen one signal.
     pub fn trigger_shutdown(&self) {
         let _ = self.shutdown_tx.send(());
+        // Executor streams never end on their own, so graceful shutdown would
+        // wait for them until it timed out.
+        self.state.executor_manager.close_all_streams();
     }
 
     /// Stops the scheduler taking new jobs and makes [`is_ready`](Self::is_ready)
@@ -591,23 +594,24 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerServer<T
 
                     warn!("{stop_reason}");
 
+                    // If executor is not already terminating then stop it. If it is terminating then it should already be shutting
+                    // down and we do not need to do anything here. The stop goes
+                    // first, while a stream executor still has its stream.
+                    if !terminating {
+                        state
+                            .executor_manager
+                            .stop_executor(&executor_id, stop_reason.clone())
+                            .await;
+                    }
+
                     // If executor is expired, remove it immediately
                     Self::remove_executor(
                         state.clone(),
                         sender_clone,
                         &executor_id,
-                        Some(stop_reason.clone()),
+                        Some(stop_reason),
                         0,
                     );
-
-                    // If executor is not already terminating then stop it. If it is terminating then it should already be shutting
-                    // down and we do not need to do anything here.
-                    if !terminating {
-                        state
-                            .executor_manager
-                            .stop_executor(&executor_id, stop_reason)
-                            .await;
-                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(

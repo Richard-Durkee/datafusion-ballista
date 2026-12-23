@@ -1490,6 +1490,11 @@ pub enum TaskDelivery {
     /// The executor polls the scheduler for tasks. Used by pull-staged
     /// scheduling.
     Pull,
+    /// The executor opens a stream to the scheduler, and the scheduler sends
+    /// tasks and other requests down it. Placement is the same as push, but
+    /// the executor needs no inbound port for tasks. Its Flight port still
+    /// serves shuffle reads.
+    Stream,
 }
 
 impl TaskDelivery {
@@ -1507,6 +1512,7 @@ impl From<TaskDelivery> for crate::serde::protobuf::TaskDeliveryMode {
         match delivery {
             TaskDelivery::Push => Self::Push,
             TaskDelivery::Pull => Self::Pull,
+            TaskDelivery::Stream => Self::Stream,
         }
     }
 }
@@ -1521,6 +1527,7 @@ impl TryFrom<crate::serde::protobuf::TaskDeliveryMode> for TaskDelivery {
         match mode {
             TaskDeliveryMode::Push => Ok(TaskDelivery::Push),
             TaskDeliveryMode::Pull => Ok(TaskDelivery::Pull),
+            TaskDeliveryMode::Stream => Ok(TaskDelivery::Stream),
             TaskDeliveryMode::Unspecified => Err(DataFusionError::Configuration(
                 "task delivery mode is unspecified".to_string(),
             )),
@@ -1533,6 +1540,7 @@ impl Display for TaskDelivery {
         match self {
             TaskDelivery::Push => f.write_str("push"),
             TaskDelivery::Pull => f.write_str("pull"),
+            TaskDelivery::Stream => f.write_str("stream"),
         }
     }
 }
