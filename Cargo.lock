@@ -1014,8 +1014,10 @@ dependencies = [
 name = "ballista-benchmarks"
 version = "56.0.0"
 dependencies = [
+ "async-trait",
  "ballista",
  "ballista-core",
+ "ballista-scheduler",
  "clap 4.6.10",
  "criterion",
  "datafusion",
@@ -1031,6 +1033,7 @@ dependencies = [
  "structopt",
  "tempfile",
  "tokio",
+ "tonic",
 ]
 
 [[package]]

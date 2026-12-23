@@ -32,8 +32,10 @@ ci = []
 default = ["mimalloc"]
 
 [dependencies]
+async-trait = { workspace = true }
 ballista = { workspace = true }
 ballista-core = { workspace = true, features = ["build-binary"] }
+ballista-scheduler = { workspace = true }
 clap = { workspace = true }
 datafusion = { workspace = true }
 datafusion-proto = { workspace = true }
@@ -47,11 +49,14 @@ structopt = { version = "0.3", default-features = false }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
     "macros",
+    "net",
     "rt",
     "rt-multi-thread",
     "parking_lot",
     "sync",
+    "time",
 ] }
+tonic = { workspace = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

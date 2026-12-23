@@ -365,6 +365,37 @@ $SPARK_HOME/bin/spark-submit \
   --debug
 ```
 
+## Scheduler Benchmark
+
+`scheduler_bench` measures the scheduler on its own, at the scale of a large
+cluster, on one machine. It runs a real scheduler with mock executors that
+report success without running anything, so what is left is the scheduler's own
+work.
+
+```bash
+cargo run --release --bin scheduler_bench -- --partitions 64,256,1024
+```
+
+For each number of partitions it prints how long the scheduler's threads were
+busy per task, the job times, the handoff time and the heap the scheduler still
+holds per finished job. If the scheduler scales linearly, the time per task is
+the same at every size. The handoff time is from the last task report of the
+stages that a stage reads to its first launch. It includes the wait for a free
+vcore, so with `--concurrency` above 1 give the cluster more `--executors` than
+the jobs can fill.
+
+The mock executors always report as with the default
+`ballista.shuffle.collect_distinct_counts` settings, so the benchmark doesn't show
+what changing those costs.
+
+The busy time is measured with the clock, so run this on a machine that is
+otherwise idle.
+
+`--metrics-per-operator` sets how much each task reports, `--task-ms` how long
+it runs, and `--concurrency` how many jobs run at once. The scheduler keeps the
+shuffle locations of finished jobs, so with one partition per task the largest
+sizes need several gigabytes of memory.
+
 ## TPC-DS
 
 The `tpcds` binary runs the TPC-DS queries on a Ballista cluster. With
