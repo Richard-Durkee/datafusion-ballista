@@ -75,11 +75,8 @@ impl Speculation {
         let single_task = config.speculative_single_task();
         let over_input_limit = single_task
             && config.speculative_max_input_bytes().is_some_and(|limit| {
-                let stages = graph.stages().values();
-                stages
-                    .map(|stage| input_file_bytes(stage.plan()))
-                    .sum::<u64>()
-                    > limit
+                let plans = graph.stages().values().map(|stage| stage.plan());
+                input_file_bytes(plans) > limit
             });
         Self {
             race_id: config.speculative_race_id(),
@@ -137,32 +134,50 @@ pub(crate) async fn create_single_task_plan(
     Ok(Arc::new(CoalescePartitionsExec::new(plan)))
 }
 
-/// Total size of the files `plan` scans. A file split into byte ranges counts
-/// each range once. Whole ranges count even when only some of their columns or
-/// row groups are read.
-fn input_file_bytes(plan: &dyn ExecutionPlan) -> u64 {
-    let own = plan
-        .downcast_ref::<DataSourceExec>()
-        .and_then(|exec| {
-            let source: &dyn Any = exec.data_source().as_ref();
-            source.downcast_ref::<FileScanConfig>().map(|config| {
-                config
-                    .file_groups
-                    .iter()
-                    .flat_map(|group| group.files())
-                    .map(|file| match &file.range {
-                        Some(range) => (range.end - range.start).max(0) as u64,
-                        None => file.object_meta.size,
-                    })
-                    .sum::<u64>()
-            })
+/// Total size of the files that `plans` scan. A file read by several scans
+/// counts once, and at most its size, and a file split into byte ranges counts the ranges it reads.
+/// Each range counts in full, whatever columns or row groups are read in it.
+fn input_file_bytes<'a>(plans: impl IntoIterator<Item = &'a dyn ExecutionPlan>) -> u64 {
+    let mut files = HashMap::new();
+    for plan in plans {
+        collect_file_ranges(plan, &mut files);
+    }
+    files
+        .into_values()
+        .map(|(size, ranges): (u64, HashSet<(i64, i64)>)| {
+            let read = ranges
+                .iter()
+                .map(|(start, end)| (end - start).max(0) as u64);
+            read.sum::<u64>().min(size)
         })
-        .unwrap_or(0);
-    own + plan
-        .children()
-        .into_iter()
-        .map(|child| input_file_bytes(child.as_ref()))
-        .sum::<u64>()
+        .sum()
+}
+
+/// Adds the byte ranges each file scan in `plan` reads to `files`, keyed by
+/// object store and path, next to the file's size.
+fn collect_file_ranges(
+    plan: &dyn ExecutionPlan,
+    files: &mut HashMap<String, (u64, HashSet<(i64, i64)>)>,
+) {
+    if let Some(exec) = plan.downcast_ref::<DataSourceExec>() {
+        let source: &dyn Any = exec.data_source().as_ref();
+        if let Some(config) = source.downcast_ref::<FileScanConfig>() {
+            for file in config.file_groups.iter().flat_map(|group| group.files()) {
+                let size = file.object_meta.size;
+                let range = match &file.range {
+                    Some(range) => (range.start, range.end),
+                    None => (0, size as i64),
+                };
+                let path =
+                    format!("{}{}", config.object_store_url, file.object_meta.location);
+                let (_, ranges) = files.entry(path).or_insert((size, HashSet::new()));
+                ranges.insert(range);
+            }
+        }
+    }
+    for child in plan.children() {
+        collect_file_ranges(child.as_ref(), files);
+    }
 }
 
 /// Keeps the whole plan in one stage.
@@ -630,14 +645,42 @@ mod tests {
     }
 
     #[test]
-    fn input_bytes_sum_over_every_scan() {
+    fn a_file_scanned_twice_counts_once() {
         use crate::test_utils::scan_with_file_groups;
         use datafusion::physical_plan::union::UnionExec;
 
         let scan = scan_with_file_groups(3);
-        assert_eq!(input_file_bytes(scan.as_ref()), 300);
+        assert_eq!(input_file_bytes([scan.as_ref()]), 300);
+        // Both scans read file0 and file1.
         let union = UnionExec::try_new(vec![scan, scan_with_file_groups(2)]).unwrap();
-        assert_eq!(input_file_bytes(union.as_ref()), 500);
+        assert_eq!(input_file_bytes([union.as_ref()]), 300);
+    }
+
+    #[test]
+    fn files_in_different_stores_count_apart() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_plan::union::UnionExec;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let scan = |store: &str| -> Arc<dyn ExecutionPlan> {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse(store).unwrap(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_group(FileGroup::new(vec![PartitionedFile::new(
+                "data/part-0.parquet",
+                100,
+            )]))
+            .build();
+            DataSourceExec::from_data_source(config)
+        };
+        let union = UnionExec::try_new(vec![scan("s3://a"), scan("s3://b")]).unwrap();
+        assert_eq!(input_file_bytes([union.as_ref()]), 200);
     }
 
     #[test]
@@ -663,6 +706,6 @@ mod tests {
         .with_file_group(range(400, 1000))
         .build();
         let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
-        assert_eq!(input_file_bytes(scan.as_ref()), 1000);
+        assert_eq!(input_file_bytes([scan.as_ref()]), 1000);
     }
 }

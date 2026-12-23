@@ -748,9 +748,9 @@ static CONFIG_ENTRIES: LazyLock<HashMap<String, ConfigEntry>> = LazyLock::new(||
         ConfigEntry::new(
             BALLISTA_SPECULATIVE_MAX_INPUT_BYTES.to_string(),
             "The most bytes of input files the single-executor run of a \
-             speculative query may read. Each file or byte range it scans \
-             counts in full, whatever columns or row groups it reads, and a \
-             table scanned twice counts twice. A query that reads more only \
+             speculative query may read. Each file counts once, however many \
+             scans read it, and in full, whatever columns or row groups they \
+             read. A query that reads more only \
              runs distributed. 0 means no limit."
                 .to_string(),
             DataType::UInt64,
