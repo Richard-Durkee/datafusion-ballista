@@ -95,6 +95,23 @@ pub use window_state::{
 
 use crate::JobId;
 
+/// The bits of a shuffle file id that hold the task id.
+const FILE_TASK_ID_BITS: u32 = 32;
+
+/// The id a task's shuffle files are named with.
+///
+/// Task ids start again from 0 when a stage is rolled back and resolved anew, so
+/// the id includes the stage attempt. Otherwise a reader could take a file that
+/// an earlier attempt left on its executor for the one it was sent to read.
+pub fn shuffle_file_id(stage_attempt: usize, task_id: usize) -> usize {
+    (stage_attempt << FILE_TASK_ID_BITS) | task_id
+}
+
+/// The task id in a `file_id` made by [`shuffle_file_id`].
+pub(crate) fn shuffle_file_task_id(file_id: u64) -> usize {
+    (file_id & ((1 << FILE_TASK_ID_BITS) - 1)) as usize
+}
+
 /// Creates the file path for a shuffle output partition.
 ///
 /// The path structure depends on the shuffle type:

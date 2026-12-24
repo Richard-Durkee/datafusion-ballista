@@ -631,9 +631,9 @@ pub struct ShuffleWriterExec {
     plan: Arc<dyn ExecutionPlan>,
     /// Path to write output streams to
     work_dir: String,
-    /// Task id (the task's append-order slot in `RunningStage.task_infos`)
-    /// used as `file_id` in shuffle paths so files from different tasks
-    /// (including retries) don't collide. Seeded by the executor's
+    /// The task's [`shuffle_file_id`](super::shuffle_file_id), used as
+    /// `file_id` in shuffle paths so files from different tasks and stage
+    /// attempts don't collide. Seeded by the executor's
     /// `create_query_stage_exec`; defaults to 0 for plans that arrive from
     /// `try_new` directly (proto decode before executor stamping, or tests).
     task_id: usize,
@@ -762,16 +762,15 @@ impl ShuffleWriterExec {
         })
     }
 
-    /// Bind this writer to a specific task_id. Called by the executor
-    /// after decoding the plan so shuffle files from different tasks in
-    /// the same stage don't collide on file_id.
+    /// Bind this writer to the task's [`shuffle_file_id`](super::shuffle_file_id).
+    /// Called by the executor after decoding the plan.
     pub fn with_task_id(mut self, task_id: usize) -> Self {
         self.task_id = task_id;
         self
     }
 
-    /// Task id (append-order slot within the stage) this writer instance
-    /// is bound to.
+    /// The [`shuffle_file_id`](super::shuffle_file_id) this writer instance is
+    /// bound to.
     pub fn task_id(&self) -> usize {
         self.task_id
     }
@@ -954,7 +953,7 @@ impl ShuffleWriterExec {
                 ));
             }
             debug!(
-                "task_id {} drained {} partitions in {}s",
+                "shuffle file {} drained {} partitions in {}s",
                 task_id,
                 num_partitions,
                 now.elapsed().as_secs()

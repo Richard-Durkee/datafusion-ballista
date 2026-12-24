@@ -35,7 +35,7 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
 use ballista_core::error::BallistaError;
-use ballista_core::execution_plans::PipelinedShuffleWriterExec;
+use ballista_core::execution_plans::{PipelinedShuffleWriterExec, shuffle_file_id};
 use ballista_core::extension::EndpointOverrideFn;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
@@ -423,7 +423,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> ExecutorServer<T,
         let exec = self.executor.execution_engine.create_query_stage_exec(
             job_id.clone(),
             stage_id,
-            task_id,
+            shuffle_file_id(stage_attempt_num, task_id),
             global_output_partition_ids,
             plan,
             &self.executor.work_dir,
@@ -1010,7 +1010,17 @@ fn executor_memory_metrics(metrics: &ExecutorMemoryMetrics) -> Vec<ExecutorMetri
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::execution_engine::{ExecutionEngine, QueryStageExecutor};
+    use crate::metrics::LoggingMetricsCollector;
+    use crate::test_util::fresh_runtime_producer;
+    use ballista_core::JobId;
+    use ballista_core::registry::BallistaFunctionRegistry;
+    use ballista_core::utils::default_config_producer;
+    use datafusion::arrow::datatypes::Schema;
     use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer, MemoryPool};
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::prelude::SessionConfig;
 
     fn values(metrics: Vec<ExecutorMetric>) -> Vec<executor_metric::Metric> {
         metrics.into_iter().filter_map(|m| m.metric).collect()
@@ -1074,5 +1084,92 @@ mod test {
             values(executor_memory_metrics(&metrics)),
             vec![executor_metric::Metric::MemoryPoolReserved(0)]
         );
+    }
+
+    /// Records the ids it is given to name shuffle files by, and runs nothing.
+    #[derive(Default)]
+    struct RecordingEngine {
+        file_ids: parking_lot::Mutex<Vec<usize>>,
+    }
+
+    impl ExecutionEngine for RecordingEngine {
+        fn create_query_stage_exec(
+            &self,
+            _job_id: JobId,
+            _stage_id: usize,
+            task_id: usize,
+            _global_output_partition_ids: Vec<usize>,
+            _plan: Arc<dyn ExecutionPlan>,
+            _work_dir: &str,
+            _config: &SessionConfig,
+        ) -> datafusion::error::Result<Arc<dyn QueryStageExecutor>> {
+            self.file_ids.lock().push(task_id);
+            datafusion::common::exec_err!("runs nothing")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pushed_task_names_its_files_by_stage_attempt() {
+        let engine = Arc::new(RecordingEngine::default());
+        let executor = Arc::new(Executor::new(
+            Default::default(),
+            "",
+            fresh_runtime_producer(),
+            Arc::new(default_config_producer),
+            Arc::new(BallistaFunctionRegistry::default()),
+            Arc::new(LoggingMetricsCollector::default()),
+            1,
+            engine.clone(),
+        ));
+        let (tx_task, _rx_task) = mpsc::channel(1);
+        let (tx_task_status, mut statuses) = mpsc::channel(1);
+        let (tx_stop, _rx_stop) = mpsc::channel(1);
+        let server = ExecutorServer::new(
+            SchedulerGrpcClient::new(
+                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+            ),
+            executor,
+            ExecutorEnv {
+                tx_task,
+                tx_task_status,
+                tx_stop,
+            },
+            BallistaCodec::<
+                datafusion_proto::protobuf::LogicalPlanNode,
+                datafusion_proto::protobuf::PhysicalPlanNode,
+            >::default(),
+            0,
+            0,
+            None,
+            ExecutorMetricCollectionPolicy::Off,
+            ExecutorHealth::new(),
+        );
+
+        server
+            .run_task(
+                "task".to_owned(),
+                CuratorTaskDefinition {
+                    scheduler_endpoint: String::new(),
+                    task: TaskDefinition {
+                        task_id: 3,
+                        task_attempt_num: 0,
+                        job_id: "job".into(),
+                        stage_id: 1,
+                        stage_attempt_num: 1,
+                        global_output_partition_ids: vec![0],
+                        vcores_consumed: 1,
+                        plan: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+                        launch_time: 0,
+                        session_id: String::new(),
+                        session_config: SessionConfig::new(),
+                        function_registry: Arc::new(BallistaFunctionRegistry::default()),
+                    },
+                },
+            )
+            .await;
+
+        assert_eq!(*engine.file_ids.lock(), [shuffle_file_id(1, 3)]);
+        // The status names the task by its plain id.
+        assert_eq!(statuses.recv().await.unwrap().task_status.task_id, 3);
     }
 }

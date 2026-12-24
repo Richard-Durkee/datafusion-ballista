@@ -27,6 +27,7 @@ use crate::executor_process::remove_job_data;
 use crate::{TaskCompletionExtras, TaskExecutionTimes, as_task_status};
 use ballista_core::JobId;
 use ballista_core::error::BallistaError;
+use ballista_core::execution_plans::shuffle_file_id;
 use ballista_core::extension::SessionConfigHelperExt;
 use ballista_core::serde::BallistaCodec;
 use ballista_core::serde::protobuf::{
@@ -436,7 +437,7 @@ async fn run_received_task<T: 'static + AsLogicalPlan, U: 'static + AsExecutionP
     let query_stage_exec = executor.execution_engine.create_query_stage_exec(
         job_id.clone(),
         stage_id as usize,
-        task_id as usize,
+        shuffle_file_id(stage_attempt_num as usize, task_id as usize),
         global_output_partition_ids,
         plan,
         &executor.work_dir,
@@ -560,6 +561,7 @@ mod tests {
     use crate::metrics::LoggingMetricsCollector;
     use crate::test_util::fresh_runtime_producer;
     use ballista_core::JobId;
+    use ballista_core::execution_plans::shuffle_file_id;
     use ballista_core::registry::BallistaFunctionRegistry;
     use ballista_core::serde::BallistaCodec;
     use ballista_core::serde::protobuf::scheduler_grpc_client::SchedulerGrpcClient;
@@ -608,6 +610,8 @@ mod tests {
     struct BlockingEngine {
         started: Arc<Notify>,
         release: Arc<Notify>,
+        /// The `task_id` of each task created.
+        task_ids: Arc<Mutex<Vec<usize>>>,
     }
 
     impl ExecutionEngine for BlockingEngine {
@@ -615,12 +619,13 @@ mod tests {
             &self,
             _job_id: JobId,
             _stage_id: usize,
-            _task_id: usize,
+            task_id: usize,
             _global_output_partition_ids: Vec<usize>,
             _plan: Arc<dyn ExecutionPlan>,
             _work_dir: &str,
             _config: &SessionConfig,
         ) -> Result<Arc<dyn QueryStageExecutor>> {
+            self.task_ids.lock().push(task_id);
             Ok(Arc::new(self.clone()))
         }
     }
@@ -773,6 +778,8 @@ mod tests {
                 .expect("encoding the plan")
                 .to_vec(),
             vcores_consumed,
+            task_id: 3,
+            stage_attempt_num: 1,
             ..Default::default()
         }
     }
@@ -852,6 +859,7 @@ mod tests {
         settle().await;
 
         handle.abort();
+        assert_eq!(*engine.task_ids.lock(), [shuffle_file_id(1, 3)]);
         assert_eq!(
             free_while_running, expected_free,
             "vcores free while a task charged {vcores_consumed} runs on {VCORES} vcores"

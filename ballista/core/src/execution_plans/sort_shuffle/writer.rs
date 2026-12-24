@@ -353,11 +353,11 @@ pub struct SortShuffleWriterExec {
     routing: ShuffleRouting,
     /// Sort shuffle configuration
     config: SortShuffleConfig,
-    /// Task id (the task's append-order slot in
-    /// `RunningStage.task_infos`). Stamped by the executor's
+    /// The task's [`shuffle_file_id`](crate::execution_plans::shuffle_file_id),
+    /// used as `file_id` in shuffle paths. Stamped by the executor's
     /// `create_query_stage_exec`; defaults to 0 for plans that arrive from
     /// `try_new` directly (proto decode before executor stamping, or
-    /// tests). Kept for symmetry with `ShuffleWriterExec`.
+    /// tests).
     task_id: usize,
     /// Global input-partition ids this task's restricted plan covers, in
     /// slice order. Position `i` of the local plan maps to
@@ -614,8 +614,8 @@ impl SortShuffleWriterExec {
         self
     }
 
-    /// Task id (append-order slot within the stage) this writer instance
-    /// is bound to.
+    /// The [`shuffle_file_id`](crate::execution_plans::shuffle_file_id) this
+    /// writer instance is bound to.
     pub fn task_id(&self) -> usize {
         self.task_id
     }
@@ -1283,7 +1283,8 @@ async fn run_coordinator(
 
     // Every input partition has finished bucketing; emit the task's single
     // data file from all of them, then describe each output partition once.
-    // The file is keyed by `task_id`, which is unique within (job, stage).
+    // The file is keyed by `task_id`, a `shuffle_file_id`, which is unique
+    // within (job, stage).
     if first_error.is_none() && !outputs.is_empty() {
         let file_id = writer.task_id as u64;
         let schema = outputs[0].schema.clone();
@@ -1312,7 +1313,7 @@ async fn run_coordinator(
                 let total_rows: u64 = partition_stats.iter().map(|(_, _, r, _)| *r).sum();
                 write_metrics.output_rows.add(total_rows as usize);
                 debug!(
-                    "Sort shuffle write for task {} completed. Output: {:?}, \
+                    "Sort shuffle write of file {} completed. Output: {:?}, \
                      Index: {:?}, Inputs: {}, Rows: {}",
                     writer.task_id,
                     data_path,

@@ -72,6 +72,7 @@ use futures::stream::StreamExt;
 use log::debug;
 
 use crate::execution_plans::range_filter::{widen_above, widen_below};
+use crate::execution_plans::shuffle_file_task_id;
 use crate::serde::protobuf::{RuntimeStatsPartitionEntry, RuntimeStatsReport};
 use crate::serde::scheduler::PartitionLocation;
 use crate::sort_key::{SortKeyCodec, SortKeySketch};
@@ -820,8 +821,9 @@ fn merge_group(group: &[&RuntimeStatsReport]) -> Result<MergedRuntimeStats> {
 /// producers.
 #[derive(Debug, Clone)]
 pub struct TaskRuntimeStats {
-    /// Producer task's task_id at the time it emitted the report. Matches
-    /// the `file_id` stamped on `ShuffleWritePartition` records.
+    /// Producer task's task_id at the time it emitted the report. The
+    /// `file_id` stamped on `ShuffleWritePartition` records contains it, see
+    /// [`shuffle_file_id`](crate::execution_plans::shuffle_file_id).
     pub producer_task_id: usize,
     /// The report itself: per-partition row counts and (in sketch mode)
     /// quantile sketches for the routing expression.
@@ -924,8 +926,9 @@ pub fn cut_partitions(
     use std::collections::HashMap;
 
     // Index sketches by (producer_task_id, sub_part_id). Under
-    // ShuffleWriter(Passthrough) file_id == task_id, so PartitionLocation's
-    // (file_id, partition_id.partition_id) is the same pair.
+    // ShuffleWriter(Passthrough) file_id contains the task_id, so
+    // PartitionLocation's (file_id, partition_id.partition_id) gives the same
+    // pair.
     // Only each file's value range is needed, never its distribution, which
     // is why the sketch beside these is merged once per report rather than
     // repeated per partition.
@@ -948,14 +951,14 @@ pub fn cut_partitions(
     let mut remapped: Vec<Vec<PartitionLocation>> = vec![Vec::new(); partition_count];
     for partition in original_partitions {
         for file in partition {
-            let Some(task_id) = file.file_id else {
+            let Some(task_id) = file.file_id.map(shuffle_file_task_id) else {
                 return internal_err!(
                     "range-repartition remap: missing file_id (partition_id={})",
                     file.partition_id.partition_id
                 );
             };
             let sub_part_id = file.partition_id.partition_id as u32;
-            let entry = ranges.get(&(task_id as usize, sub_part_id));
+            let entry = ranges.get(&(task_id, sub_part_id));
             // The NULL run belongs wholly to the partition the `nulls_first`
             // end names. `key_min`/`key_max` are value extremes, so no
             // overlap check on them can find that partition — a file whose
@@ -2058,6 +2061,27 @@ mod overlap_remap_tests {
         .unwrap();
         assert!(remapped[0].is_empty(), "no values to place");
         assert_eq!(remapped[1].len(), 1, "the run sorts last");
+    }
+
+    /// The stage attempt in a file id is not part of the producer's task id.
+    #[test]
+    fn overlap_remap_finds_the_report_of_a_later_stage_attempt() {
+        let reports = vec![sketch_report(3, vec![vec![1.0, 2.0]])];
+        let mut file = location(0, 3);
+        file.file_id = Some(crate::execution_plans::shuffle_file_id(1, 3) as u64);
+        file.partition_stats = PartitionStats::new(Some(2), None, None);
+
+        let remapped = cut_partitions(
+            vec![vec![file]],
+            &reports,
+            &cuts([10.0]),
+            &ZERO_HALO,
+            &ZERO_HALO,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!((remapped[0].len(), remapped[1].len()), (1, 0));
     }
 
     /// A producer file without `file_id` means the writer that produced it

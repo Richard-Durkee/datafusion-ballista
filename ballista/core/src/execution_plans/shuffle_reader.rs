@@ -1922,6 +1922,28 @@ mod tests {
         assert!(!remote.is_empty());
     }
 
+    #[test]
+    fn a_file_of_an_earlier_stage_attempt_is_not_read_as_local() {
+        let tmp_dir = tempdir().unwrap();
+        let work_dir = tmp_dir.path().to_string_lossy().to_string();
+        let location = |stage_attempt| {
+            let mut location = get_test_partition_locations(1, None).remove(0);
+            location.file_id =
+                Some(crate::execution_plans::shuffle_file_id(stage_attempt, 0) as u64);
+            location.is_sort_shuffle = true;
+            location
+        };
+        let written = location(0).path(&work_dir).unwrap();
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, []).unwrap();
+
+        let split = |location| local_remote_read_split(&work_dir, vec![location], false);
+        let (local, remote) = split(location(0));
+        assert_eq!((local.len(), remote.len()), (1, 0));
+        let (local, remote) = split(location(1));
+        assert_eq!((local.len(), remote.len()), (0, 1));
+    }
+
     async fn test_send_fetch_partitions(max_request_num: usize, partition_num: usize) {
         let tmp_dir = tempdir().unwrap();
         let work_dir = tmp_dir.path();

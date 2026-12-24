@@ -58,6 +58,10 @@ pub trait ExecutionEngine: Sync + Send {
     ///
     /// The returned executor will be responsible for executing the given
     /// plan partition and writing shuffle output to the specified work directory.
+    /// `task_id` names the files it writes, and is made by
+    /// [`shuffle_file_id`](ballista_core::execution_plans::shuffle_file_id), so
+    /// it is unique among all the attempts of a stage. A pipelined writer, whose
+    /// stages have a single attempt, also registers its output under it.
     #[allow(clippy::too_many_arguments)]
     fn create_query_stage_exec(
         &self,

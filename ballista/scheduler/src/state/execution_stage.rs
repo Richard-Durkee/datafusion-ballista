@@ -252,7 +252,9 @@ pub struct RunningStage {
     pub session_config: Arc<SessionConfig>,
     /// Per-task runtime-stats reports collected from every successful task
     /// in this stage attempt. Each entry pairs the producer task's `task_id`
-    /// (== `file_id` on the emitted shuffle files) with its report — the pair
+    /// (part of the `file_id` of the emitted shuffle files, see
+    /// [`shuffle_file_id`](ballista_core::execution_plans::shuffle_file_id))
+    /// with its report — the pair
     /// is what uniquely addresses a producer file, since the report's own
     /// `partition_id` field is producer-local. Merged and logged once the
     /// stage finalizes; dropped when the stage transitions to Successful.
