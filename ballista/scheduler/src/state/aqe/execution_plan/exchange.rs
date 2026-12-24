@@ -307,6 +307,38 @@ impl ExchangeExec {
         }
     }
 
+    /// Whether the finished stage wrote any of its output on `executor_id`.
+    pub(crate) fn has_output_on(&self, executor_id: &str) -> bool {
+        self.shuffle_partitions
+            .lock()
+            .iter()
+            .flatten()
+            .flatten()
+            .any(|location| location.executor_meta.id == executor_id)
+    }
+
+    /// Forgets the output of the finished stage, so its readers wait for the
+    /// stage again. It keeps its stage id, and so stays launched, unless
+    /// [`Self::clear_stage_id`] is called too.
+    pub(crate) fn reopen(&self) {
+        self.shuffle_partitions.lock().take();
+        self.column_statistics.lock().take();
+        self.range_repartition_routing.lock().take();
+    }
+
+    /// Makes the stage count as not launched. It gets a new id when it is.
+    pub(crate) fn clear_stage_id(&self) {
+        self.stage_id
+            .store(-1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Drops how the stage reading this exchange groups its partitions, which
+    /// is decided from their sizes when that stage launches.
+    pub(crate) fn clear_read_plan(&self) {
+        self.coalesce.lock().take();
+        self.skew_join.lock().take();
+    }
+
     /// Attach the paired mapper ranges selected for this join input.
     pub fn set_skew_join(&self, sp: Arc<SkewJoinPlan>) {
         self.skew_join.lock().replace(sp);

@@ -72,6 +72,14 @@ impl AdaptiveDatafusionExec {
             .store(id as i64, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Makes the final stage count as not launched. It gets a new id when it is.
+    pub(crate) fn clear_stage_id(&self) {
+        self.stage_id
+            .store(-1, std::sync::atomic::Ordering::Relaxed);
+        self.is_final
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn stage_id(&self) -> Option<usize> {
         let stage_id = self.stage_id.load(std::sync::atomic::Ordering::Relaxed);
 
@@ -80,6 +88,11 @@ impl AdaptiveDatafusionExec {
         } else {
             None
         }
+    }
+
+    /// The id that identifies this node in its job's plan.
+    pub(crate) fn plan_id(&self) -> usize {
+        self.plan_id
     }
 
     pub fn set_final_plan(&self) {

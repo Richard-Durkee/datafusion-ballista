@@ -29,10 +29,7 @@ use crate::state::aqe::test::{
 };
 use crate::state::execution_graph::ExecutionGraph;
 use crate::test_utils::payload::{PayloadCodec, PayloadExec};
-use crate::test_utils::{
-    mock_executor, revive_graph_and_complete_next_stage,
-    revive_graph_and_complete_next_stage_with_executor,
-};
+use crate::test_utils::revive_graph_and_complete_next_stage;
 use ballista_core::extension::SessionConfigExt;
 use ballista_core::serde::protobuf::job_status;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -309,29 +306,6 @@ async fn a_copy_of_a_job_sharing_a_stage_runs_apart_from_it(
         output_partitions(finished_copy.as_ref()),
         output_partitions(&graph),
         "the output partitions of the finished job and its copy"
-    );
-}
-
-// AQE does not yet rerun a finished stage whose output was lost (#1986,
-// #2539), with or without reuse, and fails the job instead. What reuse adds
-// is a stage with more than one reader; losing its output fails the same way.
-#[tokio::test]
-async fn losing_a_shared_stage_output_fails_the_rollback() {
-    let mut graph = graph(&context(true), UNION).await;
-    revive_graph_and_complete_next_stage_with_executor(
-        &mut graph,
-        &mock_executor("a".into()),
-    )
-    .unwrap();
-    graph.revive();
-
-    let err = graph.reset_stages_on_lost_executor("a").unwrap_err();
-
-    assert!(
-        err.to_string().contains(
-            "finished stage 0 was lost, and adaptive query execution cannot rerun"
-        ),
-        "{err}"
     );
 }
 

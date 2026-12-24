@@ -27,6 +27,8 @@ mod coalesce_rule;
 mod column_statistics;
 /// Jobs in which one input finishes with no rows
 mod empty_input;
+/// Finished stages whose output is lost with an executor
+mod executor_loss;
 /// Job-failure lifecycle tests for the adaptive graph
 mod job_failure;
 /// Job-success lifecycle tests for the adaptive graph
@@ -144,6 +146,29 @@ impl AdaptivePlanner {
                     .map(|e| e.stage_id().unwrap())
             })
             .collect()
+    }
+
+    /// Asserts that no stage still to launch has grouped its input already, and
+    /// that a stage offered for reuse has its output by partition.
+    pub(super) fn check_read_plans(&self) {
+        for stage in super::planner::unfinished_stages(&self.plan) {
+            if super::planner::launched_stage_id(&stage.boundary).is_some() {
+                continue;
+            }
+            for input in stage.inputs {
+                let input = input.downcast_ref::<ExchangeExec>().unwrap();
+                assert!(input.coalesce().is_none() && input.skew_join().is_none());
+            }
+        }
+        for exchange in self.reusable_stages.values() {
+            let exchange = exchange.downcast_ref::<ExchangeExec>().unwrap();
+            if let Some(partitions) = exchange.shuffle_partitions()
+                && !exchange.broadcast
+            {
+                let declared = exchange.properties().output_partitioning();
+                assert_eq!(partitions.len(), declared.partition_count());
+            }
+        }
     }
 
     /// The current physical plan.

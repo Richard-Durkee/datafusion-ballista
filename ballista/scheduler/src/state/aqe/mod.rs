@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::cache::CACHE_DATA_LOST;
+use crate::cache::{CACHE_DATA_LOST, is_external_stage_id};
 use crate::display::print_stage_metrics;
 use crate::scheduler_server::event::QueryStageSchedulerEvent;
 use crate::scheduler_server::timestamp_millis;
@@ -24,13 +24,13 @@ use crate::state::aqe::execution_plan::{ExchangeExec, RangeRepartitionRouting};
 use crate::state::aqe::planner::{AdaptivePlanner, AdaptiveStageInfo};
 use crate::state::execution_graph::{
     ExecutionGraph, ExecutionGraphBox, ExecutionStage, ResolvedStage, RunningTaskInfo,
-    StageOutput,
 };
 use crate::state::execution_stage::{
     RunningStage, external_fetch_failures, external_inputs,
 };
 use crate::state::task_manager::UpdatedStages;
 use ballista_core::JobId;
+use ballista_core::config::BALLISTA_RUNTIME_FILTER_ENABLED;
 use ballista_core::error::BallistaError;
 use ballista_core::execution_plans::{
     PartitionedBoundedWindowAggExec, PrefixMergeExec, RangeFilterExec, cut_partitions,
@@ -96,9 +96,8 @@ mod test;
 ///
 /// with many limitations, such as:
 ///
-/// - executor failure only partly: tasks of a running stage that ran on a
-///   lost executor are rerun, but a finished stage whose output was lost is
-///   not, and the job fails instead
+/// - executor failure with runtime filters enabled: the job fails if it needs
+///   the lost output of a finished stage
 /// - dynamically coalescing shuffle partitions, not supported yet
 /// - does not switch from hash join to sort merge join
 /// - does not switch from streaming aggregation to hash aggregation
@@ -133,7 +132,8 @@ pub(crate) struct AdaptiveExecutionGraph {
     end_time: u64,
     /// Map from Stage ID -> ExecutionStage
     stages: HashMap<usize, ExecutionStage>,
-    /// Stages retired after an AQE replan made them redundant. Tracked
+    /// Stages retired because an AQE replan made them redundant, or because
+    /// they started over under a new id after losing output. Tracked
     /// separately from `stages` because `is_successful()` requires every
     /// stage in the map to be Successful: a cancelled stage left behind in
     /// a non-Successful state would block job completion forever. Late
@@ -144,9 +144,10 @@ pub(crate) struct AdaptiveExecutionGraph {
 
     /// Locations of this `ExecutionGraph` final output locations
     output_locations: Vec<PartitionLocation>,
-    /// Failed stage attempts, record the failed stage attempts to limit the retry times.
-    /// Map from Stage ID -> Set<Stage_ATTPMPT_NUM>
-    failed_stage_attempts: HashMap<usize, HashSet<usize>>,
+    /// How many times in a row each stage started over because it failed to
+    /// fetch its input, to limit the retries. Keyed by the plan id of the
+    /// stage's exchange, as a stage that starts over gets a new stage id.
+    fetch_failures: HashMap<usize, usize>,
     /// Session config for this job
     session_config: Arc<SessionConfig>,
     /// Logical plan as a human-readable string, captured at submission time.
@@ -317,7 +318,7 @@ impl AdaptiveExecutionGraph {
             stages,
             retired_stages: HashSet::new(),
             output_locations: vec![],
-            failed_stage_attempts: HashMap::new(),
+            fetch_failures: HashMap::new(),
             session_config,
             logical_plan,
         })
@@ -557,6 +558,9 @@ impl AdaptiveExecutionGraph {
                 debug!("ignoring completion for superseded stage {stage_id}");
                 return Ok(HashSet::new());
             }
+            if let Some(plan_id) = self.planner.launching_plan_id(stage_id) {
+                self.fetch_failures.remove(&plan_id);
+            }
             self.resolve_prefix_merge_state(stage_id)?;
             let partitions = self.planner.take_stage_output_partitions(stage_id)?;
 
@@ -610,47 +614,53 @@ impl AdaptiveExecutionGraph {
                 column_statistics,
             )?;
 
-            let (runnable, stages_to_cancel) = self.planner.actionable_stages()?;
-
-            if let Some(runnable_stages) = runnable {
-                // at the moment planner returns all runnable stages
-                // but some of them could already be running, so we need to
-                // filter them at the moment
-                //
-                // TODO: mark stage as running to avoid returning it back
-                for stage in runnable_stages {
-                    if !self.stages.contains_key(&stage.plan.stage_id()) {
-                        let (stage_id, stage) = Self::create_resolved_stage(
-                            self.session_config.clone(),
-                            stage,
-                        )?;
-                        if let Some(registry) = &mut self.runtime_filters {
-                            registry.register(
-                                stage_id,
-                                stage.plan(),
-                                self.planner.probe_bindings(stage_id, stage.plan()),
-                            );
-                        }
-                        self.stages.insert(stage_id, stage);
-                    }
-                }
-            } else {
+            let Some(stages_to_cancel) = self.launch_runnable_stages()? else {
                 // There is no more tasks to run
                 // we update output locations
                 self.output_locations = partitions.into_iter().flatten().collect();
-            }
-            // Drop stages the replan cancelled from both the planner and
-            // graph. Tasks already dispatched may still finish; statuses
-            // for their retired stage ids are ignored below.
-            for stage_id in stages_to_cancel.iter() {
-                self.planner.cancel_stage(*stage_id)?;
-                self.retire_cancelled_stage(*stage_id);
-            }
-
+                return Ok(HashSet::new());
+            };
             Ok(stages_to_cancel)
         } else {
             Ok(HashSet::new())
         }
+    }
+
+    /// Adds the stages the planner can launch now, and retires those it no
+    /// longer has. Returns the ids of the latter, or `None` if the job has no
+    /// stage left to run.
+    fn launch_runnable_stages(
+        &mut self,
+    ) -> ballista_core::error::Result<Option<HashSet<usize>>> {
+        let (runnable, stages_to_cancel) = self.planner.actionable_stages()?;
+        let finished = runnable.is_none();
+        // at the moment planner returns all runnable stages
+        // but some of them could already be running, so we need to
+        // filter them at the moment
+        //
+        // TODO: mark stage as running to avoid returning it back
+        for stage in runnable.into_iter().flatten() {
+            if !self.stages.contains_key(&stage.plan.stage_id()) {
+                let (stage_id, stage) =
+                    Self::create_resolved_stage(self.session_config.clone(), stage)?;
+                if let Some(registry) = &mut self.runtime_filters {
+                    registry.register(
+                        stage_id,
+                        stage.plan(),
+                        self.planner.probe_bindings(stage_id, stage.plan()),
+                    );
+                }
+                self.stages.insert(stage_id, stage);
+            }
+        }
+        // Drop stages the replan cancelled from both the planner and
+        // graph. Tasks already dispatched may still finish; statuses
+        // for their retired stage ids are ignored below.
+        for stage_id in stages_to_cancel.iter() {
+            self.planner.cancel_stage(*stage_id)?;
+            self.retire_cancelled_stage(*stage_id);
+        }
+        Ok((!finished).then_some(stages_to_cancel))
     }
 
     /// Retire a stage the replan cancelled. The stage is moved out of
@@ -751,155 +761,239 @@ impl AdaptiveExecutionGraph {
         }
     }
 
-    fn reset_stages_internal(
+    /// Recovers the output that tasks failed to fetch, given as the stage that
+    /// failed, the stage that wrote it and the executor it was on. A stage that
+    /// failed to fetch `max_stage_failures` times in a row, or whose lost input
+    /// cannot be found, is added to `failed_stages` instead.
+    fn recover_lost_fetches(
         &mut self,
+        lost_fetches: Vec<(usize, usize, String)>,
+        max_stage_failures: usize,
+        failed_stages: &mut HashMap<usize, String>,
+    ) -> ballista_core::error::Result<Vec<QueryStageSchedulerEvent>> {
+        let readers: HashSet<usize> = lost_fetches.iter().map(|lost| lost.0).collect();
+        for reader in &readers {
+            let Some(plan_id) = self.planner.launching_plan_id(*reader) else {
+                continue;
+            };
+            let failures = self.fetch_failures.entry(plan_id).or_default();
+            *failures += 1;
+            if *failures >= max_stage_failures {
+                let error_msg = format!(
+                    "Stage {reader} has failed {max_stage_failures} times to fetch its input"
+                );
+                error!("{error_msg}");
+                failed_stages.insert(*reader, error_msg);
+            }
+        }
+        if !failed_stages.is_empty() || lost_fetches.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Record every loss first, so that a stage that lost output on several
+        // executors is recovered once.
+        let mut recover = || {
+            for (_, map_stage_id, executor_id) in &lost_fetches {
+                self.record_lost_output(Some(*map_stage_id), executor_id)?;
+            }
+            self.recover_lost_output()
+        };
+        let tasks_to_cancel = match recover() {
+            Ok((_, tasks)) => tasks,
+            Err(e) => {
+                let stage_id = lost_fetches[0].1;
+                failed_stages.insert(stage_id, e.to_string());
+                return Ok(vec![]);
+            }
+        };
+        // A reader that is still here has a failed task that nothing retries.
+        for reader in readers {
+            if self.stages.contains_key(&reader) {
+                failed_stages.insert(
+                    reader,
+                    "it failed to fetch input that no stage can write again".to_owned(),
+                );
+            }
+        }
+        let mut events = vec![QueryStageSchedulerEvent::JobUpdated(self.job_id.clone())];
+        if !tasks_to_cancel.is_empty() {
+            events.push(QueryStageSchedulerEvent::CancelTasks(tasks_to_cancel));
+        }
+        Ok(events)
+    }
+
+    /// Records that `executor_id` lost its share of the output of every finished
+    /// stage and, as it is gone, its tasks too. With `lost_stage`, only the
+    /// output of that stage is lost. Returns the ids of the stages that have to
+    /// run some of their tasks again.
+    ///
+    /// Call [`Self::recover_lost_output`] once all losses are recorded.
+    fn record_lost_output(
+        &mut self,
+        lost_stage: Option<usize>,
         executor_id: &str,
-    ) -> ballista_core::error::Result<(HashSet<usize>, Vec<RunningTaskInfo>)> {
+    ) -> ballista_core::error::Result<HashSet<usize>> {
         let job_id = self.job_id.clone();
-        // collect the input stages that need to resubmit
-        let mut resubmit_inputs: HashSet<usize> = HashSet::new();
+        let mut changed = HashSet::new();
 
-        let mut reset_running_stage = HashSet::new();
-        let mut rollback_resolved_stages = HashSet::new();
-        let mut rollback_running_stages = HashSet::new();
-        let mut resubmit_successful_stages = HashSet::new();
-
-        let mut empty_inputs: HashMap<usize, StageOutput> = HashMap::new();
-        // check the unresolved, resolved and running stages
-        self.stages
-            .iter_mut()
-            .for_each(|(stage_id, stage)| {
-                let stage_inputs = match stage {
-                    ExecutionStage::UnResolved(stage) => {
-                        &mut stage.inputs
-                    }
-                    ExecutionStage::Resolved(stage) => {
-                        &mut stage.inputs
-                    }
-                    ExecutionStage::Running(stage) => {
+        self.planner.mark_lost_output(lost_stage, executor_id);
+        for (stage_id, stage) in self.stages.iter_mut() {
+            let inputs = match stage {
+                ExecutionStage::UnResolved(stage) => &mut stage.inputs,
+                ExecutionStage::Resolved(stage) => &mut stage.inputs,
+                ExecutionStage::Running(stage) => {
+                    if lost_stage.is_none() {
                         let reset = stage.reset_tasks(executor_id);
                         if reset > 0 {
                             warn!(
-                        "Reset {reset} tasks for running job/stage {job_id}/{stage_id} on lost Executor {executor_id}"
-                        );
-                            reset_running_stage.insert(*stage_id);
+                                "Reset {reset} tasks for running job/stage {job_id}/{stage_id} on lost Executor {executor_id}"
+                            );
+                            changed.insert(*stage_id);
                         }
-                        &mut stage.inputs
                     }
-                    _ => &mut empty_inputs
-                };
-
-                // For each stage input, check whether there are input locations match that executor
-                // and calculate the resubmit input stages if the input stages are successful.
-                let mut rollback_stage = false;
-                stage_inputs.iter_mut().for_each(|(input_stage_id, stage_output)| {
-                    let mut match_found = false;
-                    stage_output.partition_locations.iter_mut().for_each(
-                        |(_partition, locs)| {
-                            let before_len = locs.len();
-                            locs.retain(|loc| loc.executor_meta.id != executor_id);
-                            if locs.len() < before_len {
-                                match_found = true;
-                            }
-                        },
-                    );
-                    if match_found {
-                        stage_output.complete = false;
-                        rollback_stage = true;
-                        resubmit_inputs.insert(*input_stage_id);
-                    }
-                });
-
-                if rollback_stage {
-                    match stage {
-                        ExecutionStage::Resolved(_) => {
-                            rollback_resolved_stages.insert(*stage_id);
-                            warn!(
-                            "Roll back resolved job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec");
-                        }
-                        ExecutionStage::Running(_) => {
-                            rollback_running_stages.insert(*stage_id);
-                            warn!(
-                            "Roll back running job/stage {job_id}/{stage_id} and change ShuffleReaderExec back to UnresolvedShuffleExec");
-                        }
-                        _ => {}
+                    &mut stage.inputs
+                }
+                ExecutionStage::Successful(stage) => &mut stage.inputs,
+                ExecutionStage::Failed(_) => continue,
+            };
+            for (input_id, input) in inputs.iter_mut() {
+                if lost_stage.is_some_and(|lost_stage| lost_stage != *input_id) {
+                    continue;
+                }
+                for locations in input.partition_locations.values_mut() {
+                    let before = locations.len();
+                    locations.retain(|loc| loc.executor_meta.id != executor_id);
+                    if locations.len() < before {
+                        input.complete = false;
                     }
                 }
-            });
-
-        for stage_id in &reset_running_stage {
+            }
+        }
+        for stage_id in &changed {
             self.planner
                 .remove_exchange_locations(*stage_id, executor_id);
         }
 
-        // check and reset the successful stages
-        if !resubmit_inputs.is_empty() {
-            self.stages
-                .iter_mut()
-                .filter(|(stage_id, _stage)| resubmit_inputs.contains(stage_id))
-                .filter_map(|(_stage_id, stage)| {
-                    if let ExecutionStage::Successful(success) = stage {
-                        Some(success)
-                    } else {
-                        None
-                    }
-                })
-                .for_each(|stage| {
-                    let reset = stage.reset_tasks(executor_id);
-                    if reset > 0 {
-                        resubmit_successful_stages.insert(stage.stage_id);
-                        warn!(
-                            "Reset {} tasks for successful job/stage {}/{} on lost Executor {}",
-                            reset, job_id, stage.stage_id, executor_id
-                        )
-                    }
-                });
-        }
-        // The lost executor held output of a finished stage that later stages
-        // still need, and AQE cannot rerun a finished stage yet. The caller
-        // fails the job on this error rather than leaving it to hang.
-        if let Some(stage_id) = resubmit_successful_stages.iter().min() {
-            return Err(BallistaError::General(cannot_rerun_finished_stage(
-                *stage_id,
-            )));
-        }
-        // Any other stage whose input was on the lost executor would be rolled
-        // back to unresolved, and nothing in the adaptive graph resolves a
-        // stage again: stages only come resolved from the planner. Fail rather
-        // than leave it to hang.
-        if let Some(stage_id) = rollback_resolved_stages
-            .union(&rollback_running_stages)
+        // No stage of this graph can write external (cache) data again.
+        if let Some(stage_id) = self
+            .stages
+            .iter()
+            .filter(|(_, stage)| {
+                let inputs = match stage {
+                    ExecutionStage::UnResolved(stage) => &stage.inputs,
+                    ExecutionStage::Resolved(stage) => &stage.inputs,
+                    ExecutionStage::Running(stage) => &stage.inputs,
+                    _ => return false,
+                };
+                inputs
+                    .iter()
+                    .any(|(id, input)| is_external_stage_id(*id) && !input.is_complete())
+            })
+            .map(|(stage_id, _)| *stage_id)
             .min()
         {
             return Err(BallistaError::General(format!(
-                "stage {stage_id} lost input on executor {executor_id}, and \
-                 adaptive query execution cannot roll back a stage yet; retry \
-                 the query, or set ballista.planner.adaptive.enabled to false \
-                 to use the static planner, which recovers lost output"
+                "Stage {stage_id} {CACHE_DATA_LOST} on executor {executor_id}; retry the query"
             )));
         }
-
-        // Only tasks of running stages were reset; they are rescheduled, and
-        // none are left running to cancel.
-        Ok((reset_running_stage, vec![]))
+        Ok(changed)
     }
 
-    /// Clear the stage failure count for this stage if the stage is finally success
-    fn clear_stage_failure(&mut self, stage_id: usize) {
-        self.failed_stage_attempts.remove(&stage_id);
+    /// Reruns the lost tasks of each finished stage whose output is still
+    /// needed, and starts over the stages that were reading it (see
+    /// [`AdaptivePlanner::reopen_lost_stages`]). Returns the ids of the stages
+    /// that changed, and the tasks to cancel.
+    fn recover_lost_output(
+        &mut self,
+    ) -> ballista_core::error::Result<(HashSet<usize>, Vec<RunningTaskInfo>)> {
+        let job_id = self.job_id.clone();
+        let mut changed = HashSet::new();
+        let Some(needed) = self.planner.needed_lost_stage() else {
+            return Ok((changed, vec![]));
+        };
+        if self.runtime_filters.is_some() {
+            return Err(BallistaError::General(cannot_rerun_finished_stage(needed)));
+        }
+
+        // Rerunning only the lost tasks keeps what the others reported, except
+        // for their runtime statistics and window state.
+        let rerunnable: HashSet<usize> = self
+            .stages
+            .iter()
+            .filter_map(|(stage_id, stage)| match stage {
+                ExecutionStage::Successful(stage)
+                    if stage.inputs.values().all(|input| input.is_complete())
+                        && !matches!(
+                            repartition_routing_expr(stage.plan.as_ref()),
+                            Ok(Some(_)) | Err(_)
+                        )
+                        && !feeds_prefix_merge(&self.planner.plan, *stage_id) =>
+                {
+                    Some(*stage_id)
+                }
+                _ => None,
+            })
+            .collect();
+        let reopened = self
+            .planner
+            .reopen_lost_stages(|stage_id| rerunnable.contains(&stage_id))?;
+
+        let mut tasks_to_cancel = vec![];
+        for stage_id in &reopened.dropped {
+            warn!(
+                "Start job/stage {job_id}/{stage_id} over, as output it needs or wrote was lost"
+            );
+            if let Some(ExecutionStage::Running(stage)) = self.stages.remove(stage_id) {
+                tasks_to_cancel.extend(stage.running_tasks().into_iter().map(
+                    |(task_id, stage_id, executor_id)| RunningTaskInfo {
+                        task_id,
+                        job_id: job_id.clone(),
+                        stage_id,
+                        executor_id,
+                    },
+                ));
+            }
+            self.retired_stages.insert(*stage_id);
+        }
+        for (stage_id, executors) in &reopened.rerun {
+            warn!(
+                "Rerun the tasks of finished job/stage {job_id}/{stage_id} whose output was lost"
+            );
+            if let Some(ExecutionStage::Successful(stage)) = self.stages.get_mut(stage_id)
+            {
+                for executor_id in executors {
+                    stage.reset_tasks(executor_id);
+                }
+            }
+            self.rerun_successful_stage(*stage_id);
+        }
+        changed.extend(reopened.dropped);
+        changed.extend(reopened.rerun.into_iter().map(|(stage_id, _)| stage_id));
+
+        self.launch_runnable_stages()?;
+        Ok((changed, tasks_to_cancel))
     }
 }
 
-/// Why a job fails when it needs the lost output of finished stage
-/// `stage_id`: AQE cannot rerun a finished stage (#1986, #2539). Its planner
-/// no longer tracks the stage, so the rerun's tasks could not report, and
-/// the job would hang.
+/// Whether a `PrefixMergeExec` of `plan` reads the window state that the tasks
+/// of stage `stage_id` report.
+fn feeds_prefix_merge(plan: &Arc<dyn ExecutionPlan>, stage_id: usize) -> bool {
+    plan.exists(|node| {
+        Ok(node.downcast_ref::<PrefixMergeExec>().is_some_and(|merge| {
+            descend_to_boundary_stage_id(merge.input()) == Some(stage_id)
+        }))
+    })
+    .unwrap_or(true)
+}
+
+/// Why a job with runtime filters fails when it needs the lost output of
+/// finished stage `stage_id`: the filters are tied to the ids of the stages that
+/// build and use them, which change when a stage starts over.
 fn cannot_rerun_finished_stage(stage_id: usize) -> String {
     format!(
         "the output of finished stage {stage_id} was lost, and adaptive query \
-         execution cannot rerun a finished stage yet; retry the query, or set \
-         ballista.planner.adaptive.enabled to false to use the static planner, \
-         which recovers lost output"
+         execution cannot rerun a finished stage when runtime filters are enabled; \
+         retry the query, or set {BALLISTA_RUNTIME_FILTER_ENABLED} to false"
     )
 }
 
@@ -1039,12 +1133,9 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
         // let current_running_stages: HashSet<usize> =
         //     HashSet::from_iter(self.running_stages());
 
-        // Copy the failed stage attempts from self
-        let mut failed_stage_attempts: HashMap<usize, HashSet<usize>> = HashMap::new();
-        for (stage_id, attempts) in self.failed_stage_attempts.iter() {
-            failed_stage_attempts
-                .insert(*stage_id, HashSet::from_iter(attempts.iter().copied()));
-        }
+        // The output that tasks failed to fetch: the stage that failed, the
+        // stage that wrote it, and the executor it was on.
+        let mut lost_fetches: Vec<(usize, usize, String)> = vec![];
 
         let mut successful_stages = HashSet::new();
         let mut failed_stages = HashMap::new();
@@ -1100,76 +1191,34 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
                                 Some(FailedReason::FetchPartitionError(
                                     fetch_partition_error,
                                 )) => {
-                                    let failed_attempts = failed_stage_attempts
-                                        .entry(stage_id)
-                                        .or_default();
-                                    failed_attempts.insert(task_stage_attempt_num);
-                                    if failed_attempts.len() < max_stage_failures {
-                                        let map_stage_id =
-                                            fetch_partition_error.map_stage_id as usize;
-                                        let map_partition_id = fetch_partition_error
-                                            .map_partition_id
-                                            as usize;
-                                        let executor_id =
-                                            fetch_partition_error.executor_id;
-
-                                        if !failed_stages.is_empty() {
-                                            let error_msg = format!(
-                                                "Stages was marked failed, ignore FetchPartitionError from task {task_identity}"
-                                            );
-                                            warn!("{error_msg}");
-                                        } else if !external_fetch_failures(
-                                            &running_stage.inputs,
-                                            &executor_id,
-                                            map_stage_id,
-                                            map_partition_id,
-                                        )
-                                        .is_empty()
-                                        {
-                                            // Cache data is another job's output, and
-                                            // this graph cannot re-resolve a rolled-back
-                                            // stage to read a rebuild.
-                                            let error_msg = format!(
-                                                "Stage {stage_id} {CACHE_DATA_LOST} on executor {executor_id}; retry the query"
-                                            );
-                                            error!("{error_msg}");
-                                            failed_stages.insert(stage_id, error_msg);
-                                        } else {
-                                            // Recovering would rerun the finished map
-                                            // stage, which AQE cannot do yet: fail this
-                                            // reading stage, and with it the job,
-                                            // instead of hanging it.
-                                            let error_msg =
-                                                cannot_rerun_finished_stage(map_stage_id);
-                                            error!(
-                                                "Stage {stage_id} failed to fetch partition {map_partition_id} of stage {map_stage_id} from executor {executor_id}: {error_msg}"
-                                            );
-                                            failed_stages.insert(stage_id, error_msg);
-                                        }
-                                    } else {
-                                        let mut error_msg = format!(
-                                            "Stage {} has failed {} times, \
-                                            most recent failure reason: {:?}",
-                                            stage_id,
-                                            max_stage_failures,
-                                            failed_task.error
+                                    let map_stage_id =
+                                        fetch_partition_error.map_stage_id as usize;
+                                    let executor_id = fetch_partition_error.executor_id;
+                                    if !external_fetch_failures(
+                                        &running_stage.inputs,
+                                        &executor_id,
+                                        map_stage_id,
+                                        fetch_partition_error.map_partition_id as usize,
+                                    )
+                                    .is_empty()
+                                    {
+                                        // Cache data is another job's output, and
+                                        // this graph cannot re-resolve a stage to
+                                        // read a rebuild.
+                                        let error_msg = format!(
+                                            "Stage {stage_id} {CACHE_DATA_LOST} on executor {executor_id}; retry the query"
                                         );
-                                        if !external_fetch_failures(
-                                            &running_stage.inputs,
-                                            &fetch_partition_error.executor_id,
-                                            fetch_partition_error.map_stage_id as usize,
-                                            fetch_partition_error.map_partition_id
-                                                as usize,
-                                        )
-                                        .is_empty()
-                                        {
-                                            error_msg.push_str(&format!(
-                                                " ({CACHE_DATA_LOST} on executor {}; retry the query)",
-                                                fetch_partition_error.executor_id
-                                            ));
-                                        }
                                         error!("{error_msg}");
                                         failed_stages.insert(stage_id, error_msg);
+                                    } else {
+                                        let lost = (stage_id, map_stage_id, executor_id);
+                                        if !lost_fetches.contains(&lost) {
+                                            warn!(
+                                                "{task_identity} failed to fetch the output of stage {map_stage_id} from executor {}: {}",
+                                                lost.2, failed_task.error
+                                            );
+                                            lost_fetches.push(lost);
+                                        }
                                     }
                                 }
                                 Some(FailedReason::ExecutionError(_)) => {
@@ -1307,12 +1356,11 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
                     );
                 }
             } else if self.retired_stages.contains(&stage_id) {
-                // The stage was retired after an AQE replan made it
-                // redundant, so a late status from one of its tasks is
-                // stale: discard it instead of failing the whole update
-                // (which would wedge the job).
+                // The stage was retired, so a late status from one of its
+                // tasks is stale: discard it instead of failing the whole
+                // update (which would wedge the job).
                 warn!(
-                    "Stage {}/{} was retired by an AQE replan; ignoring late status for task(s) {:?}",
+                    "Stage {}/{} was retired; ignoring late status for task(s) {:?}",
                     job_id,
                     stage_id,
                     stage_task_statuses
@@ -1327,21 +1375,28 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
             }
         }
 
-        // Update failed stage attempts back to self
-        for (stage_id, attempts) in failed_stage_attempts.iter() {
-            self.failed_stage_attempts
-                .insert(*stage_id, HashSet::from_iter(attempts.iter().copied()));
+        for stage_id in successful_stages {
+            self.succeed_stage(stage_id);
+        }
+        let mut events = vec![];
+        if failed_stages.is_empty() {
+            events = self.recover_lost_fetches(
+                lost_fetches,
+                max_stage_failures,
+                &mut failed_stages,
+            )?;
         }
 
-        self.processing_stages_update(UpdatedStages {
+        events.extend(self.processing_stages_update(UpdatedStages {
             resolved_stages: Default::default(),
-            successful_stages,
+            successful_stages: Default::default(),
             failed_stages,
-            // A fetch failure fails its stage instead of rolling it back and
-            // rerunning its input; see above.
+            // A stage that has to read its input again starts over instead of
+            // being rolled back; see `recover_lost_output`.
             rollback_running_stages: Default::default(),
             resubmit_successful_stages: Default::default(),
-        })
+        })?);
+        Ok(events)
     }
 
     /// Return all the currently running stage ids
@@ -1456,27 +1511,18 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
             .collect()
     }
 
-    /// Reset running and successful stages on a given executor
-    /// This will first check the unresolved/resolved/running stages and reset the running tasks and successful tasks.
-    /// Then it will check the successful stage and whether there are running parent stages need to read shuffle from it.
-    /// If yes, reset the successful tasks and roll back the resolved shuffle recursively.
+    /// Resets the tasks that ran on the lost executor, and recovers the output
+    /// of finished stages that was on it.
     ///
     /// Returns the reset stage ids and running tasks should be killed
     fn reset_stages_on_lost_executor(
         &mut self,
         executor_id: &str,
     ) -> ballista_core::error::Result<(HashSet<usize>, Vec<RunningTaskInfo>)> {
-        let mut reset = HashSet::new();
-        let mut tasks_to_cancel = vec![];
-        loop {
-            let reset_stage = self.reset_stages_internal(executor_id)?;
-            if !reset_stage.0.is_empty() {
-                reset.extend(reset_stage.0.iter());
-                tasks_to_cancel.extend(reset_stage.1)
-            } else {
-                return Ok((reset, tasks_to_cancel));
-            }
-        }
+        let mut changed = self.record_lost_output(None, executor_id)?;
+        let (recovered, tasks_to_cancel) = self.recover_lost_output()?;
+        changed.extend(recovered);
+        Ok((changed, tasks_to_cancel))
     }
 
     fn reset_unlaunched_task(
@@ -1513,7 +1559,6 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
         if let Some(ExecutionStage::Running(stage)) = self.stages.remove(&stage_id) {
             self.stages
                 .insert(stage_id, ExecutionStage::Successful(stage.to_successful()));
-            self.clear_stage_failure(stage_id);
             true
         } else {
             warn!(
@@ -1593,9 +1638,9 @@ impl ExecutionGraph for AdaptiveExecutionGraph {
         }
     }
 
-    /// Convert successful stage to be running. The adaptive graph does not
-    /// call this: its planner no longer tracks a finished stage, so it fails
-    /// the job instead (see [cannot_rerun_finished_stage]).
+    /// Convert successful stage to be running, to rerun its lost tasks. Its
+    /// planner has to track it again first, see
+    /// [`AdaptivePlanner::reopen_lost_stages`].
     fn rerun_successful_stage(&mut self, stage_id: usize) -> bool {
         if let Some(ExecutionStage::Successful(stage)) = self.stages.remove(&stage_id) {
             self.stages

@@ -443,7 +443,7 @@ fn attach_reader_bounds(
     .map(|transformed| transformed.data)
 }
 
-/// Walk `plan` and resolve every pending [`RangeFilterExec`]'s bounds from
+/// Walk `plan` and resolve every [`RangeFilterExec`]'s bounds from
 /// its own descendant boundary `ExchangeExec`'s stored routing. Called at
 /// `adapt_to_ballista` time, once the upstream stage's sketches have
 /// merged into cuts and been parked on the boundary `ExchangeExec` via
@@ -466,8 +466,8 @@ fn attach_reader_bounds(
 ///
 /// Errors if descent hits a fork (multi-child op) before reaching an
 /// `ExchangeExec`, if the RFE has anything other than 1 child, if the
-/// descendant `ExchangeExec` has no resolved routing yet, or if its
-/// routing_expr disagrees with the RFE's — all four are plant-time or
+/// descendant `ExchangeExec` has no resolved routing and the RFE has no
+/// bounds from an earlier one, or if its routing_expr disagrees with the RFE's — all four are plant-time or
 /// stage-progress bugs.
 fn resolve_range_filter_cuts(
     plan: &Arc<dyn ExecutionPlan>,
@@ -476,9 +476,6 @@ fn resolve_range_filter_cuts(
         let Some(rf) = node.downcast_ref::<RangeFilterExec>() else {
             return Ok(TreeNodeRecursion::Continue);
         };
-        if rf.raw_bounds().is_some() {
-            return Ok(TreeNodeRecursion::Continue);
-        }
         let children = rf.children();
         let [child] = children.as_slice() else {
             return datafusion::common::internal_err!(
@@ -486,7 +483,15 @@ fn resolve_range_filter_cuts(
                 children.len()
             );
         };
-        let routing = descend_to_boundary_routing(child)?;
+        // A stage that starts over can read a range-repartition that did too,
+        // and so has new cuts. A filter below the inputs of this stage keeps its
+        // bounds when the routing it came from is gone.
+        let routing = match descend_to_boundary_routing(child) {
+            Err(_) if rf.raw_bounds().is_some() => {
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            routing => routing?,
+        };
         if !rf.filter_expr().eq(&routing.routing_expr) {
             return datafusion::common::internal_err!(
                 "RangeFilterExec filter_expr `{}` disagrees with its descendant \
@@ -569,6 +574,49 @@ mod tests {
     fn asc(schema: &Arc<Schema>, col: &str) -> PhysicalSortExpr {
         let column = Column::new_with_schema(col, schema).unwrap();
         PhysicalSortExpr::new_default(Arc::new(column))
+    }
+
+    #[test]
+    fn a_range_filter_follows_the_cuts_of_a_stage_that_started_over() {
+        let schema = f64_schema();
+        let empty: Vec<Vec<RecordBatch>> = vec![vec![], vec![]];
+        let source =
+            MemorySourceConfig::try_new_exec(&empty, schema.clone(), None).unwrap();
+        let v = asc(&schema, "v").expr;
+        let exchange = Arc::new(ExchangeExec::new(source, None, 0));
+        let zero = ScalarValue::Float64(Some(0.0));
+        let filter: Arc<dyn ExecutionPlan> = Arc::new(
+            RangeFilterExec::try_new_pending(
+                Arc::clone(&exchange) as _,
+                Arc::clone(&v),
+                zero.clone(),
+                zero,
+                None,
+            )
+            .unwrap(),
+        );
+        let resolve_with_cut = |cut: f64| {
+            let cuts = vec![ScalarValue::Float64(Some(cut))];
+            exchange.resolve_range_repartition_routing(RangeRepartitionRouting {
+                cuts: cuts.clone(),
+                nulls_first: false,
+                routing_expr: Arc::clone(&v),
+            });
+            resolve_range_filter_cuts(&filter).unwrap();
+            let bounds = filter
+                .downcast_ref::<RangeFilterExec>()
+                .and_then(|filter| filter.raw_bounds())
+                .unwrap();
+            assert_eq!(
+                format!("{bounds:?}"),
+                format!("{:?}", raw_bounds_from_cuts(&cuts))
+            );
+        };
+
+        resolve_with_cut(15.0);
+        exchange.reopen();
+        resolve_range_filter_cuts(&filter).unwrap();
+        resolve_with_cut(20.0);
     }
 
     /// When the exchange's child declares an output ordering, the adapter

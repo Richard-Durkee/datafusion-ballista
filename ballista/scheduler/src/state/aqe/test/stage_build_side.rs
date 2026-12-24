@@ -29,17 +29,22 @@
 //! on is a build side whose size is an *estimate* sitting over the broadcast
 //! budget. No table a test is willing to build produces that.
 
+use crate::state::aqe::execution_plan::ExchangeExec;
 use crate::state::aqe::planner::AdaptivePlanner;
 use crate::state::aqe::test::stats_table::{estimated_statistics, sized_statistics};
 use crate::state::aqe::test::{
     MB, ballista_ctx, mock_partitions_with_size, mock_partitions_with_statistics,
-    narrow_schema, register_stats_table,
+    narrow_schema, register_stats_table, unused_executor,
 };
 use ballista_core::assert_plan;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::datasource::MemTable;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::context::SessionContext;
+use datafusion::physical_plan::Partitioning;
+use datafusion::physical_plan::expressions::col;
+use datafusion::physical_plan::union::UnionExec;
 use std::sync::Arc;
 
 /// A build side whose size is only a guess, sitting over the shipped 128 MB
@@ -169,13 +174,13 @@ async fn reuses_the_staged_exchange_when_the_build_side_measures_too_large() {
     ");
 }
 
-async fn runtime_filter_planner() -> AdaptivePlanner {
+/// Two tables with rows, the smaller one within the broadcast budget only once
+/// it is measured.
+async fn small_build_planner(settings: &[&str]) -> AdaptivePlanner {
     let ctx = ballista_ctx();
     // Lower the broadcast budget so a small MemTable can trigger a staged build.
-    for setting in [
-        "ballista.planner.runtime_filter.enabled = true",
-        "ballista.optimizer.broadcast_join_threshold_bytes = 500",
-    ] {
+    let budget = "ballista.optimizer.broadcast_join_threshold_bytes = 500";
+    for setting in settings.iter().chain([&budget]) {
         ctx.sql(&format!("SET {setting}"))
             .await
             .unwrap()
@@ -208,7 +213,8 @@ async fn runtime_filter_planner() -> AdaptivePlanner {
 
 #[tokio::test]
 async fn runtime_filter_applies_after_staged_build_broadcasts() {
-    let mut planner = runtime_filter_planner().await;
+    let mut planner =
+        small_build_planner(&["ballista.planner.runtime_filter.enabled = true"]).await;
     let first = planner.actionable_stages().unwrap().0.unwrap();
     assert_eq!(first.len(), 1);
     assert_plan!(first[0].plan.as_ref(), @ "
@@ -245,7 +251,8 @@ async fn runtime_filter_applies_after_staged_build_broadcasts() {
 
 #[tokio::test]
 async fn runtime_filter_reuses_completed_build_for_partitioned_fallback() {
-    let mut planner = runtime_filter_planner().await;
+    let mut planner =
+        small_build_planner(&["ballista.planner.runtime_filter.enabled = true"]).await;
     assert_eq!(planner.actionable_stages().unwrap().0.unwrap().len(), 1);
     planner
         .finalise_stage_internal(0, mock_partitions_with_size(128, 1024))
@@ -269,4 +276,49 @@ async fn runtime_filter_reuses_completed_build_for_partitioned_fallback() {
       FilterExec: val@1 > 0, projection=[id@0]
         DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
     ");
+}
+
+/// A build side staged with hash partitions and then broadcast is written again
+/// for the broadcast alone, so a later subplan like it can't read it by
+/// partition.
+#[tokio::test]
+async fn a_broadcast_build_side_written_again_is_not_reused_by_partition() {
+    let mut planner = small_build_planner(&[]).await;
+    planner.actionable_stages().unwrap();
+    planner
+        .finalise_stage_internal(0, mock_partitions_with_statistics())
+        .unwrap();
+    assert_eq!(planner.reusable_stages.len(), 1);
+    planner.actionable_stages().unwrap();
+    let executor = unused_executor().id.clone();
+    planner.mark_lost_output(None, &executor);
+
+    let reopened = planner.reopen_lost_stages(|_| true).unwrap();
+
+    assert_eq!(reopened.rerun.len(), 1);
+    assert!(planner.reusable_stages.is_empty());
+}
+
+/// A stage read both as a broadcast and by partition writes the partitions of
+/// the latter, on the pass that launches it and on later ones.
+#[tokio::test]
+async fn a_stage_with_a_broadcast_and_a_partitioned_reader_writes_partitions() {
+    let schema = narrow_schema();
+    let input = MemorySourceConfig::try_new_exec(&vec![vec![]; 6], schema.clone(), None);
+    let id = col("id", &schema).unwrap();
+    let by_id =
+        ExchangeExec::new(input.unwrap(), Some(Partitioning::Hash(vec![id], 4)), 10);
+    let broadcast = Arc::new(by_id.to_broadcast(11));
+    let plan = UnionExec::try_new(vec![broadcast, Arc::new(by_id)]).unwrap();
+    let ctx = ballista_ctx();
+    let mut planner =
+        AdaptivePlanner::try_from_plan(ctx.state().config(), plan, "job".into()).unwrap();
+
+    for _ in 0..2 {
+        let stages = planner.runnable_stages().unwrap().unwrap();
+        assert_eq!(stages.len(), 1);
+        let written = stages[0].plan.shuffle_output_partitioning().unwrap();
+        assert_eq!(written.partition_count(), 4);
+    }
+    assert_eq!(planner.take_stage_output_partitions(0).unwrap().len(), 4);
 }

@@ -314,7 +314,8 @@ The adaptive scheduler code lives under [`ballista/scheduler/src/state/aqe`], wi
 
 The adaptive path currently covers the happy path only. Known gaps, each with a tracking issue:
 
-- Executor failure handling on the AQE path ([#1986])
+- Executor failure handling with runtime filters enabled, or for data of a cached DataFrame: a job
+  that loses output it still needs fails instead of rerunning the stage that wrote it ([#1986])
 - Switching from hash join to sort-merge join based on runtime statistics ([#1988])
 - Switching from streaming aggregation to hash aggregation based on runtime statistics ([#1989])
 
