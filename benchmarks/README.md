@@ -477,10 +477,8 @@ DataFusion query text. A default run (no `--query`) executes `1..=99` minus
 ### CI
 
 `.github/workflows/tpcds.yml` runs the SF1 suite against a local
-scheduler + executor on every push/PR touching `ballista/**` or
-`benchmarks/**`, under the default (static) planner. The adaptive planner
-(AQE on) is not gated yet — it currently fails many TPC-DS queries with an
-`EmptyExec invalid partition` assertion (issue #2047); re-enable an AQE-on run
-once that is fixed.
+scheduler + executor, in staged mode with the default (adaptive) planner and in
+pipelined mode. `.github/workflows/tpc.yml` decides when it runs: in the merge
+queue, on pull requests labelled `run-tpcds`, and on demand.
 
 [1]: http://www.tpc.org/tpch/
