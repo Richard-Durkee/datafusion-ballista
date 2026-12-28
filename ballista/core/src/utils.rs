@@ -27,6 +27,7 @@ use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::config::{ConfigEntry, ConfigOptions, DATAFUSION_FFI_CONFIG_NAMESPACE};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::{SessionConfig, SessionState};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -37,6 +38,7 @@ use futures::StreamExt;
 use log::{error, info, warn};
 use std::any::Any;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::BufWriter;
 use std::net::SocketAddr;
@@ -572,6 +574,50 @@ pub fn get_current_time() -> u128 {
 ///
 /// Logged redactions also include the original value's byte length.
 pub const REDACTED: &str = "<redacted>";
+
+/// Lists the options of a session as they are sent to the scheduler and the
+/// executors, each under the key [`ConfigOptions::set`] accepts.
+///
+/// [`ConfigOptions::entries`] returns the keys of an extension as the extension
+/// itself lists them. Extensions declared with `extensions_options!` leave out
+/// their [`ConfigExtension::PREFIX`], so it is added here. Some extensions,
+/// such as [`BallistaConfig`], already include it.
+///
+/// A struct declared with `extensions_options!` and nested in another one lists
+/// its keys without the name of the field that holds it. A key listed twice for
+/// that reason is left out, as either value could be applied to the wrong option.
+///
+/// [`ConfigExtension::PREFIX`]: datafusion::config::ConfigExtension::PREFIX
+pub(crate) fn session_config_entries(options: &ConfigOptions) -> Vec<ConfigEntry> {
+    let mut entries = options.entries();
+    entries.retain(|entry| entry.key.starts_with("datafusion."));
+
+    for (prefix, extension) in options.extensions.iter() {
+        let mut key_counts = HashMap::new();
+        let mut extension_entries = extension.entries();
+        for entry in &mut extension_entries {
+            let has_prefix = entry
+                .key
+                .split_once('.')
+                .is_some_and(|(first, _)| first == prefix);
+            // The FFI extension holds the options of several extensions, each
+            // under its own prefix.
+            if !has_prefix && prefix != DATAFUSION_FFI_CONFIG_NAMESPACE {
+                entry.key = format!("{prefix}.{}", entry.key);
+            }
+            *key_counts.entry(entry.key.clone()).or_insert(0) += 1;
+        }
+        extension_entries.retain(|entry| {
+            let unique = key_counts[&entry.key] == 1;
+            if !unique {
+                log::debug!("not sending ambiguous configuration key: `{}`", entry.key);
+            }
+            unique
+        });
+        entries.extend(extension_entries);
+    }
+    entries
+}
 
 /// Parts of a configuration key that mark its value as a possible secret.
 const SENSITIVE_KEY_PARTS: [&str; 6] = [

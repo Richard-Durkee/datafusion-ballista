@@ -29,7 +29,9 @@ use crate::serde::protobuf::{
 };
 use crate::serde::protobuf::{RunningJob, SuccessfulJob};
 use crate::serde::scheduler::PipelinedPartitionLocation;
-use crate::utils::{GrpcClientConfig, create_grpc_client_endpoint};
+use crate::utils::{
+    GrpcClientConfig, create_grpc_client_endpoint, session_config_entries,
+};
 use crate::version;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -395,9 +397,7 @@ pub fn execute_query_params<T: 'static + AsLogicalPlan>(
         .try_encode(&mut buf)
         .map_err(|e| e.context("failed to encode logical plan"))?;
 
-    let settings = session_config
-        .options()
-        .entries()
+    let settings = session_config_entries(session_config.options())
         .iter()
         .map(
             |datafusion::config::ConfigEntry { key, value, .. }| KeyValuePair {
@@ -440,9 +440,7 @@ pub async fn execute_physical_plan<U: 'static + AsExecutionPlan>(
         .try_encode(&mut buf)
         .map_err(|e| e.context("failed to encode physical plan"))?;
 
-    let settings = session_config
-        .options()
-        .entries()
+    let settings = session_config_entries(session_config.options())
         .iter()
         .map(
             |datafusion::config::ConfigEntry { key, value, .. }| KeyValuePair {

@@ -54,12 +54,75 @@ async fn assert_job_name_setting(ctx: &SessionContext) -> datafusion::error::Res
 
 #[cfg(test)]
 mod remote {
-    use crate::common::{ALLTYPES_ID_GT_4, ALLTYPES_ID_GT_4_SQL, register_alltypes};
-    use crate::{assert_job_name_setting, job_name_state};
-    use ballista::prelude::SessionContextExt;
-    use datafusion::{
-        assert_batches_eq, execution::SessionStateBuilder, prelude::SessionContext,
+    use crate::common::{
+        ALLTYPES_ID_GT_4, ALLTYPES_ID_GT_4_SQL, register_alltypes,
+        setup_test_cluster_with_builders, state_with_config,
     };
+    use crate::{assert_job_name_setting, job_name_state};
+    use ballista::prelude::{SessionConfigExt, SessionContextExt};
+    use datafusion::{
+        assert_batches_eq,
+        common::extensions_options,
+        config::ConfigExtension,
+        execution::{SessionStateBuilder, runtime_env::RuntimeEnv},
+        prelude::{SessionConfig, SessionContext},
+    };
+    use std::sync::{Arc, Mutex};
+
+    extensions_options! {
+        struct TenantOptions {
+            /// Tenant the session belongs to
+            name: String, default = "none".to_string()
+        }
+    }
+
+    impl ConfigExtension for TenantOptions {
+        const PREFIX: &'static str = "tenant";
+    }
+
+    fn tenant_name(config: &SessionConfig) -> String {
+        let tenant = config.options().extensions.get::<TenantOptions>();
+        tenant.unwrap().name.clone()
+    }
+
+    /// An option of an extension that the client, the scheduler and the executor
+    /// all register reaches the tasks of the session that sets it.
+    #[tokio::test]
+    async fn should_send_custom_extension_options_to_executors()
+    -> datafusion::error::Result<()> {
+        let config_producer = Arc::new(|| {
+            SessionConfig::new_with_ballista()
+                .with_option_extension(TenantOptions::default())
+        });
+        // the runtime producer runs on the executor, with the session
+        // configuration of the task it creates a runtime for
+        let seen_by_executor = Arc::new(Mutex::new(vec![]));
+        let seen = Arc::clone(&seen_by_executor);
+        let (host, port) = setup_test_cluster_with_builders(
+            config_producer.clone(),
+            Arc::new(move |config| {
+                seen.lock().unwrap().push(tenant_name(config));
+                Ok(Arc::new(RuntimeEnv::default()))
+            }),
+            Arc::new(|config| Ok(state_with_config(config))),
+        )
+        .await;
+
+        let ctx = SessionContext::remote_with_state(
+            &format!("df://{host}:{port}"),
+            state_with_config(config_producer()),
+        )
+        .await?;
+        ctx.sql("SET tenant.name = 'acme'").await?.show().await?;
+        register_alltypes(&ctx, "test").await;
+        let result = ctx.sql(ALLTYPES_ID_GT_4_SQL).await?.collect().await?;
+
+        assert_batches_eq!(ALLTYPES_ID_GT_4, &result);
+        let seen = seen_by_executor.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|name| name == "acme"), "{seen:?}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn should_execute_sql_show_with_custom_state() -> datafusion::error::Result<()>

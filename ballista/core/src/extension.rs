@@ -34,7 +34,7 @@ use crate::execution_plans::plan_algebra::PartitionSliceableResolver;
 use crate::planner::BallistaQueryPlanner;
 use crate::serde::protobuf::KeyValuePair;
 use crate::serde::{BallistaLogicalExtensionCodec, BallistaPhysicalExtensionCodec};
-use crate::utils::redact_config_value;
+use crate::utils::{redact_config_value, session_config_entries};
 use datafusion::common::DFSchemaRef;
 use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionState};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -770,8 +770,7 @@ impl SessionConfigExt for SessionConfig {
 
 impl SessionConfigHelperExt for SessionConfig {
     fn to_key_value_pairs(&self) -> Vec<KeyValuePair> {
-        self.options()
-            .entries()
+        session_config_entries(self.options())
             .iter()
             // TODO: revisit this log once we this option is removed
             //
@@ -1129,6 +1128,8 @@ impl UserDefinedLogicalNodeCore for BallistaCacheNode {
 #[cfg(test)]
 mod test {
     use datafusion::{
+        common::{config_namespace, extensions_options},
+        config::{ConfigExtension, DATAFUSION_FFI_CONFIG_NAMESPACE},
         execution::{SessionState, SessionStateBuilder},
         prelude::SessionConfig,
     };
@@ -1137,6 +1138,19 @@ mod test {
         config::{BALLISTA_EXECUTION_MODE, BALLISTA_JOB_NAME, ExecutionMode},
         extension::{SessionConfigExt, SessionConfigHelperExt, SessionStateExt},
     };
+
+    extensions_options! {
+        struct TenantOptions {
+            /// Tenant the session belongs to
+            name: String, default = "none".to_string()
+            /// Most rows a query may return
+            row_limit: Option<usize>, default = None
+        }
+    }
+
+    impl ConfigExtension for TenantOptions {
+        const PREFIX: &'static str = "tenant";
+    }
 
     // Ballista disables round robin repatriations
     #[tokio::test]
@@ -1240,6 +1254,123 @@ mod test {
                 .iter()
                 .any(|p| p.key == "datafusion.catalog.information_schema")
         )
+    }
+
+    #[test]
+    fn should_round_trip_custom_extension_options() {
+        let new_config = || {
+            SessionConfig::new_with_ballista()
+                .with_option_extension(TenantOptions::default())
+        };
+        let mut config = new_config();
+        config.options_mut().set("tenant.name", "acme").unwrap();
+        config.options_mut().set("tenant.row_limit", "10").unwrap();
+
+        let pairs = config.to_key_value_pairs();
+        let restored = new_config().update_from_key_value_pair(&pairs);
+
+        let tenant = restored
+            .options()
+            .extensions
+            .get::<TenantOptions>()
+            .unwrap();
+        assert_eq!(tenant.name, "acme");
+        assert_eq!(tenant.row_limit, Some(10));
+    }
+
+    // every key that is sent has to be one that `ConfigOptions::set` accepts
+    #[test]
+    fn should_send_only_keys_that_can_be_set() {
+        let mut config = SessionConfig::new_with_ballista()
+            .with_option_extension(TenantOptions::default());
+        config.options_mut().set("tenant.row_limit", "10").unwrap();
+
+        let pairs = config.to_key_value_pairs();
+        let mut keys: Vec<_> = pairs.iter().map(|p| &p.key).collect();
+        keys.sort();
+        let sent = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), sent, "a key is sent twice");
+
+        for pair in pairs {
+            if let Some(value) = pair.value {
+                config.options_mut().set(&pair.key, &value).unwrap();
+            }
+        }
+    }
+
+    // both structs list their option as `name`
+    #[test]
+    fn should_not_mix_up_options_of_nested_extension_structs() {
+        extensions_options! {
+            struct Database {
+                name: String, default = "none".to_string()
+            }
+        }
+        extensions_options! {
+            struct Service {
+                name: String, default = "none".to_string()
+                port: usize, default = 0
+                database: Database, default = Database::default()
+            }
+        }
+        impl ConfigExtension for Service {
+            const PREFIX: &'static str = "service";
+        }
+
+        let new_config = || {
+            SessionConfig::new_with_ballista().with_option_extension(Service::default())
+        };
+        let mut config = new_config();
+        config.options_mut().set("service.name", "api").unwrap();
+        config.options_mut().set("service.port", "80").unwrap();
+        config
+            .options_mut()
+            .set("service.database.name", "users")
+            .unwrap();
+
+        let restored =
+            new_config().update_from_key_value_pair(&config.to_key_value_pairs());
+        let service = restored.options().extensions.get::<Service>().unwrap();
+        assert_eq!(service.port, 80);
+        assert_eq!(service.name, "none");
+        assert_eq!(service.database.name, "none");
+    }
+
+    // options that cross DataFusion's FFI boundary, as in Python, are held by one
+    // extension that lists them under the prefixes of their own extensions
+    #[test]
+    fn should_keep_keys_of_ffi_options() {
+        config_namespace! {
+            struct ForeignTenant {
+                name: String, default = "none".to_string()
+            }
+        }
+        extensions_options! {
+            struct FfiOptions {
+                foreign_tenant: ForeignTenant, default = ForeignTenant::default()
+            }
+        }
+        impl ConfigExtension for FfiOptions {
+            const PREFIX: &'static str = DATAFUSION_FFI_CONFIG_NAMESPACE;
+        }
+
+        let new_config = || {
+            SessionConfig::new_with_ballista()
+                .with_option_extension(FfiOptions::default())
+        };
+        let mut config = new_config();
+        config
+            .options_mut()
+            .set("foreign_tenant.name", "acme")
+            .unwrap();
+
+        let pairs = config.to_key_value_pairs();
+        assert!(pairs.iter().any(|p| p.key == "foreign_tenant.name"));
+
+        let restored = new_config().update_from_key_value_pair(&pairs);
+        let options = restored.options().extensions.get::<FfiOptions>().unwrap();
+        assert_eq!(options.foreign_tenant.name, "acme");
     }
 
     #[test]

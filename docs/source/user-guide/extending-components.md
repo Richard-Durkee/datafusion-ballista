@@ -35,6 +35,21 @@ Ballista executor can be configured using `ExecutorProcessConfig` which supports
 
 Ballista scheduler can be tuned using `SchedulerConfig` which supports overriding `config producer`, `session builder`, `logical codec`, `physical codec` and setting a `partition sliceable resolver`.
 
+## Custom Configuration Options
+
+Options of your own can be declared with DataFusion's `extensions_options!` macro and
+registered with `SessionConfig::with_option_extension`. Register the same extension in the
+client's session configuration and in the `config producer` of the scheduler and the
+executors. A value set on the session, for example with `SET tenant.name = 'acme'`, is then
+sent with each job, and is part of the `SessionConfig` that the executor's `runtime producer`
+and the operators of a task see. The scheduler and the executors ignore options of an
+extension they have not registered.
+
+Every option of the extension that has a value is sent, including those left at their
+defaults, so the values of the session replace the ones an executor's `config producer` sets.
+Group options with `config_namespace!` rather than by nesting `extensions_options!` structs,
+as DataFusion lists the options of the latter without the name of their group.
+
 ## Combining Codecs
 
 To use several extension codecs at once, such as one per table format, combine
